@@ -21,6 +21,21 @@ type Config struct {
 	Telemetry         Telemetry
 	Positions         Positions
 	Push              Push
+	GRPC              GRPC
+	Broker            Broker
+}
+
+type GRPC struct {
+	Addr string `env:"GRPC_ADDR,required,notEmpty"`
+}
+
+type Broker struct {
+	Brokers          []string      `env:"BROKER_BROKERS,required,notEmpty" validate:"min=1,dive,hostname_port"`
+	RequestTimeout   time.Duration `env:"BROKER_REQUEST_TIMEOUT" envDefault:"5s" validate:"gt=0"`
+	EventsTopic      string        `env:"TRIP_EVENTS_TOPIC" envDefault:"trip.events.v1" validate:"required"`
+	CommandsTopic    string        `env:"TRIP_COMMANDS_TOPIC" envDefault:"trip.commands.v1" validate:"required"`
+	CommandsDLQTopic string        `env:"TRIP_COMMANDS_DLQ_TOPIC" envDefault:"trip.commands.v1.dlq" validate:"required"`
+	ConsumerGroup    string        `env:"CONSUMER_GROUP" envDefault:"trip-service" validate:"required"`
 }
 
 type Positions struct {
@@ -31,8 +46,8 @@ type Positions struct {
 }
 
 type Push struct {
-	HTTPURL        string        `env:"PUSH_HTTP_URL,required,notEmpty" validate:"url"`
-	RequestTimeout time.Duration `env:"PUSH_REQUEST_TIMEOUT"            envDefault:"1s" validate:"gt=0"`
+	GRPCAddr       string        `env:"PUSH_GRPC_ADDR,required,notEmpty" validate:"hostname_port"`
+	RequestTimeout time.Duration `env:"PUSH_REQUEST_TIMEOUT" envDefault:"1s" validate:"gt=0"`
 }
 
 type HTTP struct {
@@ -69,7 +84,6 @@ func Load() (Config, error) {
 	}
 
 	cfg.Telemetry.Endpoint = strings.TrimRight(cfg.Telemetry.Endpoint, "/")
-	cfg.Push.HTTPURL = strings.TrimRight(cfg.Push.HTTPURL, "/")
 
 	return cfg, nil
 }

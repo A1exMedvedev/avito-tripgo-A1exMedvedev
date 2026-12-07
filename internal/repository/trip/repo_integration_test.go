@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"os"
 	"sync"
 	"testing"
@@ -33,6 +34,8 @@ import (
 	"github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/model"
 	positionrepo "github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/repository/position"
 	triprepo "github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/repository/trip"
+	"github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/service/idempotency"
+	"github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/usecase/trip/create"
 )
 
 const (
@@ -610,3 +613,107 @@ func TestListPositions_SortedByRecordedAtThenID(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []trip.Position{saved[1], saved[2], saved[0]}, got)
 }
+
+func TestClaimCommand_RepeatedClaimReturnsTripOfFirstOne(t *testing.T) {
+	ctx := context.Background()
+	tr := newTrip(t)
+	commandID := uuid.New()
+
+	err := txm.Do(ctx, func(ctx context.Context) error {
+		claimed, err := repo.ClaimCommand(ctx, commandID, tr.ID)
+		require.NoError(t, err)
+		assert.True(t, claimed, "первая доставка занимает command_id")
+
+		return repo.Save(ctx, tr)
+	})
+	require.NoError(t, err)
+
+	claimed, err := repo.ClaimCommand(ctx, commandID, uuid.New())
+	require.NoError(t, err)
+	assert.False(t, claimed, "повторная доставка того же command_id не вставляет строку")
+
+	got, err := repo.FetchCommandTripID(ctx, commandID)
+	require.NoError(t, err)
+	assert.Equal(t, tr.ID, got)
+}
+
+func TestClaimCommand_RolledBackTogetherWithTrip(t *testing.T) {
+	ctx := context.Background()
+	busy := newTrip(t)
+	require.NoError(t, repo.Save(ctx, busy))
+
+	tr := newTrip(t)
+	tr.DriverID = busy.DriverID
+	commandID := uuid.New()
+
+	err := txm.Do(ctx, func(ctx context.Context) error {
+		if _, err := repo.ClaimCommand(ctx, commandID, tr.ID); err != nil {
+			return err
+		}
+
+		return repo.Save(ctx, tr)
+	})
+	require.ErrorIs(t, err, trip.ErrDriverBusy)
+
+	_, err = repo.FetchCommandTripID(ctx, commandID)
+	require.ErrorIs(t, err, pgx.ErrNoRows, "command_id откатился вместе с поездкой")
+}
+
+func TestCreateTrip_ConcurrentDeliveriesOfOneCommand_OnlyOneTrip(t *testing.T) {
+	const attempts = 8
+
+	ctx := context.Background()
+	commandID := uuid.New()
+	driverID := uuid.New()
+
+	uc := create.New(repo, idempotency.New(repo, time.Hour), txm, discardMetrics{}, slog.New(slog.DiscardHandler),
+		func() time.Time { return time.Now().UTC().Truncate(time.Microsecond) }, uuid.NewV7)
+
+	results := make([]model.CreateTripResult, attempts)
+	errs := make([]error, attempts)
+
+	var wg sync.WaitGroup
+	for i := range attempts {
+		wg.Go(func() {
+			results[i], errs[i] = uc.Do(ctx, model.CreateTripInput{
+				Params: trip.Params{
+					UserID:   uuid.New(),
+					DriverID: driverID,
+					Start:    trip.Point{Latitude: 59.9398, Longitude: 30.3146},
+					End:      trip.Point{Latitude: 59.9290, Longitude: 30.3626},
+					Price:    1450,
+				},
+				CommandID: &commandID,
+			})
+		})
+	}
+	wg.Wait()
+
+	created := 0
+
+	for i := range attempts {
+		require.NoError(t, errs[i])
+
+		if !results[i].Replayed {
+			created++
+		}
+	}
+
+	tripID, err := repo.FetchCommandTripID(ctx, commandID)
+	require.NoError(t, err)
+
+	t.Cleanup(func() {
+		_, err := testPool.Exec(context.Background(), `DELETE FROM trips WHERE id = $1`, tripID)
+		assert.NoError(t, err)
+	})
+
+	assert.Equal(t, 1, created)
+
+	for i := range attempts {
+		assert.Equal(t, tripID, results[i].Trip.ID, "все доставки видят одну и ту же поездку")
+	}
+}
+
+type discardMetrics struct{}
+
+func (discardMetrics) TripCreated(context.Context) {}

@@ -25,7 +25,12 @@ type (
 		TripCompleted(ctx context.Context)
 	}
 
+	events interface {
+		TripCompleted(ctx context.Context, t trip.Trip) error
+	}
+
 	logger interface {
 		InfoContext(ctx context.Context, msg string, args ...any)
+		ErrorContext(ctx context.Context, msg string, args ...any)
 	}
 )

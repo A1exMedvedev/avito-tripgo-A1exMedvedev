@@ -5,16 +5,26 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"google.golang.org/grpc"
 
 	"github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/config"
+	"github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/consumer/tripcommands"
 	"github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/gateway/push"
+	grpclist "github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/grpc/position/list"
+	grpcsave "github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/grpc/position/save"
+	grpcserver "github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/grpc/server"
+	grpccreate "github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/grpc/trip/create"
+	grpcfinish "github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/grpc/trip/finish"
+	grpcget "github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/grpc/trip/get"
 	"github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/http/health"
 	httplist "github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/http/position/list"
 	httpsave "github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/http/position/save"
@@ -23,9 +33,11 @@ import (
 	httpfinish "github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/http/trip/finish"
 	httpget "github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/http/trip/get"
 	"github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/infra/clock"
+	"github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/infra/kafka"
 	"github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/infra/postgres"
 	"github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/infra/postgres/transaction"
 	"github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/infra/telemetry"
+	"github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/producer/tripevents"
 	positionrepo "github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/repository/position"
 	triprepo "github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/repository/trip"
 	"github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/service/idempotency"
@@ -38,12 +50,16 @@ import (
 )
 
 type Container struct {
-	log       *slog.Logger
-	telemetry *telemetry.Telemetry
-	pool      *pgxpool.Pool
-	push      *push.Client
-	positions *positions.Pool
-	server    *http.Server
+	log        *slog.Logger
+	telemetry  *telemetry.Telemetry
+	pool       *pgxpool.Pool
+	push       *push.Client
+	producer   *kafka.Producer
+	consumer   *kafka.Consumer
+	positions  *positions.Pool
+	server     *http.Server
+	grpcServer *grpc.Server
+	grpcAddr   string
 }
 
 func New(ctx context.Context, cfg config.Config) (c *Container, err error) {
@@ -71,11 +87,35 @@ func New(ctx context.Context, cfg config.Config) (c *Container, err error) {
 		}
 	}()
 
+	pushClient, err := push.New(cfg.Push.GRPCAddr, cfg.Push.RequestTimeout, tel.TracerProvider, tel.MeterProvider, tel.Propagator)
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() {
+		if err != nil {
+			_ = pushClient.Close()
+		}
+	}()
+
+	producer, err := kafka.NewProducer(cfg.Broker.Brokers, cfg.Broker.RequestTimeout, tel.TracerProvider, tel.MeterProvider)
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() {
+		if err != nil {
+			producer.Close()
+		}
+	}()
+
 	c = &Container{
 		log:       log,
 		telemetry: tel,
 		pool:      pool,
-		push:      push.New(cfg.Push.HTTPURL, cfg.Push.RequestTimeout, tel.TracerProvider, tel.Propagator),
+		push:      pushClient,
+		producer:  producer,
+		grpcAddr:  cfg.GRPC.Addr,
 	}
 
 	handler, err := c.wire(cfg)
@@ -130,15 +170,57 @@ func (c *Container) wire(cfg config.Config) (http.Handler, error) {
 	}
 
 	log := c.log
+	events := tripevents.New(c.producer, cfg.Broker.EventsTopic, metrics, uuid.NewV7, now)
+
+	createTrip := usecasecreate.New(trips, idempotency.New(trips, cfg.IdempotencyKeyTTL), txManager, metrics, log, now, uuid.NewV7)
+	getTrip := usecaseget.New(trips)
+	finishTrip := usecasefinish.New(trips, txManager, metrics, events, log, now)
+	savePosition := usecasesave.New(trips, tripPositions, txManager, c.positions, metrics, now)
+	listPositions := usecaselist.New(trips, tripPositions)
+
+	c.consumer, err = kafka.NewConsumer(
+		kafka.ConsumerConfig{
+			Brokers:        cfg.Broker.Brokers,
+			Topic:          cfg.Broker.CommandsTopic,
+			Group:          cfg.Broker.ConsumerGroup,
+			RequestTimeout: cfg.Broker.RequestTimeout,
+		},
+		tripcommands.New(createTrip, c.producer, cfg.Broker.CommandsDLQTopic, metrics, log, now),
+		c.telemetry.TracerProvider,
+		c.telemetry.MeterProvider,
+		log,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	c.grpcServer, err = grpcserver.New(
+		grpcserver.Handlers{
+			Create:        grpccreate.New(createTrip, log),
+			Get:           grpcget.New(getTrip, log),
+			Finish:        grpcfinish.New(finishTrip, log),
+			SavePosition:  grpcsave.New(savePosition, log),
+			ListPositions: grpclist.New(listPositions, log),
+		},
+		grpcserver.Telemetry{
+			Log:            log,
+			TracerProvider: c.telemetry.TracerProvider,
+			MeterProvider:  c.telemetry.MeterProvider,
+			Propagator:     c.telemetry.Propagator,
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
 
 	return router.New(
 		router.Handlers{
-			Create:        httpcreate.New(usecasecreate.New(trips, idempotency.New(trips, cfg.IdempotencyKeyTTL), txManager, metrics, log, now, uuid.NewV7), log),
-			Get:           httpget.New(usecaseget.New(trips), log),
-			Finish:        httpfinish.New(usecasefinish.New(trips, txManager, metrics, log, now), log),
+			Create:        httpcreate.New(createTrip, log),
+			Get:           httpget.New(getTrip, log),
+			Finish:        httpfinish.New(finishTrip, log),
 			Health:        health.New(c.pool, cfg.DB.QueryTimeout, log),
-			SavePosition:  httpsave.New(usecasesave.New(trips, tripPositions, txManager, c.positions, metrics, now), log),
-			ListPositions: httplist.New(usecaselist.New(trips, tripPositions), log),
+			SavePosition:  httpsave.New(savePosition, log),
+			ListPositions: httplist.New(listPositions, log),
 		},
 		router.Telemetry{
 			Log:            log,
@@ -154,9 +236,10 @@ func (c *Container) Logger() *slog.Logger {
 }
 
 func (c *Container) Start(ctx context.Context) <-chan error {
-	failed := make(chan error, 1)
+	failed := make(chan error, 2)
 
 	c.positions.Start(ctx)
+	c.consumer.Start(ctx)
 
 	go func() {
 		c.log.InfoContext(ctx, "http server started", slog.String("addr", c.server.Addr))
@@ -166,14 +249,39 @@ func (c *Container) Start(ctx context.Context) <-chan error {
 		}
 	}()
 
+	go func() {
+		if err := c.serveGRPC(ctx); err != nil {
+			failed <- err
+		}
+	}()
+
 	return failed
 }
 
-func (c *Container) Shutdown(ctx context.Context) {
-	if err := c.server.Shutdown(ctx); err != nil {
-		c.log.ErrorContext(ctx, "graceful shutdown timed out, closing connections forcibly", slog.Any("error", err))
+func (c *Container) serveGRPC(ctx context.Context) error {
+	lis, err := (&net.ListenConfig{}).Listen(ctx, "tcp", c.grpcAddr)
+	if err != nil {
+		return fmt.Errorf("grpc server: %w", err)
+	}
 
-		_ = c.server.Close()
+	c.log.InfoContext(ctx, "grpc server started", slog.String("addr", c.grpcAddr))
+
+	if err := c.grpcServer.Serve(lis); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+		return fmt.Errorf("grpc server: %w", err)
+	}
+
+	return nil
+}
+
+func (c *Container) Shutdown(ctx context.Context) {
+	var wg sync.WaitGroup
+
+	wg.Go(func() { c.shutdownHTTP(ctx) })
+	wg.Go(func() { c.shutdownGRPC(ctx) })
+	wg.Wait()
+
+	if err := c.consumer.Stop(ctx); err != nil {
+		c.log.ErrorContext(ctx, "kafka consumer stopped forcibly", slog.Any("error", err))
 	}
 
 	c.positions.StopScanner(ctx)
@@ -182,12 +290,42 @@ func (c *Container) Shutdown(ctx context.Context) {
 		c.log.ErrorContext(ctx, "position workers stopped forcibly", slog.Any("error", err))
 	}
 
+	c.producer.Close()
+
+	if err := c.push.Close(); err != nil {
+		c.log.WarnContext(ctx, "push client close failed", slog.Any("error", err))
+	}
+
 	if err := c.telemetry.Shutdown(ctx); err != nil {
 		c.log.WarnContext(ctx, "telemetry shutdown failed", slog.Any("error", err))
 	}
 
-	c.push.Close()
 	c.pool.Close()
+}
+
+func (c *Container) shutdownHTTP(ctx context.Context) {
+	if err := c.server.Shutdown(ctx); err != nil {
+		c.log.ErrorContext(ctx, "graceful shutdown timed out, closing connections forcibly", slog.Any("error", err))
+
+		_ = c.server.Close()
+	}
+}
+
+func (c *Container) shutdownGRPC(ctx context.Context) {
+	stopped := make(chan struct{})
+
+	go func() {
+		c.grpcServer.GracefulStop()
+		close(stopped)
+	}()
+
+	select {
+	case <-stopped:
+	case <-ctx.Done():
+		c.log.ErrorContext(ctx, "grpc graceful stop timed out, closing connections forcibly", slog.Any("error", ctx.Err()))
+		c.grpcServer.Stop()
+		<-stopped
+	}
 }
 
 func now() time.Time {

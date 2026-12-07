@@ -17,6 +17,7 @@ import (
 type mocks struct {
 	trips   *MocktripRepository
 	metrics *Mockmetrics
+	events  *Mockevents
 	log     *Mocklogger
 }
 
@@ -49,6 +50,22 @@ func TestUsecase_Do(t *testing.T) {
 				m.trips.EXPECT().SaveStatusChange(gomock.Any(), statusChange).Return(nil)
 				m.metrics.EXPECT().TripCompleted(gomock.Any())
 				m.log.EXPECT().InfoContext(gomock.Any(), "trip completed", gomock.Any())
+				m.events.EXPECT().TripCompleted(gomock.Any(), completed).Return(nil)
+			},
+			in:      tripID,
+			want:    completed,
+			wantErr: assert.NoError,
+		},
+		{
+			name: "ошибка публикации события не откатывает завершение, ошибка в логе",
+			setup: func(m mocks) {
+				m.trips.EXPECT().Fetch(gomock.Any(), tripID).Return(active, nil)
+				m.trips.EXPECT().Finish(gomock.Any(), completed).Return(nil)
+				m.trips.EXPECT().SaveStatusChange(gomock.Any(), statusChange).Return(nil)
+				m.metrics.EXPECT().TripCompleted(gomock.Any())
+				m.log.EXPECT().InfoContext(gomock.Any(), "trip completed", gomock.Any())
+				m.events.EXPECT().TripCompleted(gomock.Any(), completed).Return(assert.AnError)
+				m.log.EXPECT().ErrorContext(gomock.Any(), "publish trip completed event failed", gomock.Any())
 			},
 			in:      tripID,
 			want:    completed,
@@ -120,11 +137,12 @@ func TestUsecase_Do(t *testing.T) {
 			m := mocks{
 				trips:   NewMocktripRepository(ctrl),
 				metrics: NewMockmetrics(ctrl),
+				events:  NewMockevents(ctrl),
 				log:     NewMocklogger(ctrl),
 			}
 			tt.setup(m)
 
-			uc := finish.New(m.trips, passThroughTx(ctrl), m.metrics, m.log, func() time.Time { return now })
+			uc := finish.New(m.trips, passThroughTx(ctrl), m.metrics, m.events, m.log, func() time.Time { return now })
 			got, err := uc.Do(context.Background(), tt.in)
 
 			tt.wantErr(t, err)

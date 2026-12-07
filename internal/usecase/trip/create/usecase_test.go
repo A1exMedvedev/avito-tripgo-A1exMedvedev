@@ -25,6 +25,7 @@ func TestUsecase_Do(t *testing.T) {
 	tripID := uuid.MustParse("00000000-0000-4000-8000-000000000001")
 	existingID := uuid.MustParse("00000000-0000-4000-8000-000000000002")
 	key := uuid.MustParse("00000000-0000-4000-8000-000000000003")
+	commandID := uuid.MustParse("00000000-0000-4000-8000-000000000006")
 	now := time.Date(2026, 8, 24, 12, 0, 0, 0, time.UTC)
 
 	params := trip.Params{
@@ -107,6 +108,48 @@ func TestUsecase_Do(t *testing.T) {
 				m.idempotency.EXPECT().Claim(gomock.Any(), claimedKey).Return(uuid.Nil, false, assert.AnError)
 			},
 			in:      model.CreateTripInput{Params: params, IdempotencyKey: &key},
+			want:    model.CreateTripResult{},
+			wantErr: errorIs(assert.AnError),
+		},
+		{
+			name: "успех, команда из брокера обрабатывается впервые",
+			setup: func(m mocks) {
+				m.idempotency.EXPECT().ClaimCommand(gomock.Any(), commandID, tripID).Return(uuid.Nil, true, nil)
+				m.trips.EXPECT().Save(gomock.Any(), created).Return(nil)
+				m.trips.EXPECT().SaveStatusChange(gomock.Any(), statusChange).Return(nil)
+				m.metrics.EXPECT().TripCreated(gomock.Any())
+				m.log.EXPECT().InfoContext(gomock.Any(), "trip created", gomock.Any())
+			},
+			in:      model.CreateTripInput{Params: params, CommandID: &commandID},
+			want:    model.CreateTripResult{Trip: created},
+			wantErr: assert.NoError,
+		},
+		{
+			name: "повторная доставка команды не создаёт вторую поездку",
+			setup: func(m mocks) {
+				m.idempotency.EXPECT().ClaimCommand(gomock.Any(), commandID, tripID).Return(existingID, false, nil)
+				m.trips.EXPECT().Fetch(gomock.Any(), existingID).Return(existing, nil)
+			},
+			in:      model.CreateTripInput{Params: params, CommandID: &commandID},
+			want:    model.CreateTripResult{Trip: existing, Replayed: true},
+			wantErr: assert.NoError,
+		},
+		{
+			name: "новая команда, но водитель занят",
+			setup: func(m mocks) {
+				m.idempotency.EXPECT().ClaimCommand(gomock.Any(), commandID, tripID).Return(uuid.Nil, true, nil)
+				m.trips.EXPECT().Save(gomock.Any(), created).Return(trip.ErrDriverBusy)
+			},
+			in:      model.CreateTripInput{Params: params, CommandID: &commandID},
+			want:    model.CreateTripResult{},
+			wantErr: errorIs(trip.ErrDriverBusy),
+		},
+		{
+			name: "ошибка при занятии идентификатора команды",
+			setup: func(m mocks) {
+				m.idempotency.EXPECT().ClaimCommand(gomock.Any(), commandID, tripID).Return(uuid.Nil, false, assert.AnError)
+			},
+			in:      model.CreateTripInput{Params: params, CommandID: &commandID},
 			want:    model.CreateTripResult{},
 			wantErr: errorIs(assert.AnError),
 		},

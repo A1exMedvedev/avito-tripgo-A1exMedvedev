@@ -13,4 +13,6 @@ import (
 type repository interface {
 	ClaimIdempotencyKey(ctx context.Context, k model.IdempotencyKey, expiredBefore time.Time) (claimed bool, err error)
 	FetchIdempotencyKey(ctx context.Context, key uuid.UUID) (model.IdempotencyKey, error)
+	ClaimCommand(ctx context.Context, commandID, tripID uuid.UUID) (claimed bool, err error)
+	FetchCommandTripID(ctx context.Context, commandID uuid.UUID) (uuid.UUID, error)
 }

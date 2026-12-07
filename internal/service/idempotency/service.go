@@ -37,3 +37,17 @@ func (s *Service) Claim(ctx context.Context, k model.IdempotencyKey) (existingTr
 
 	return existing.TripID, false, nil
 }
+
+func (s *Service) ClaimCommand(ctx context.Context, commandID, tripID uuid.UUID) (existingTripID uuid.UUID, claimed bool, err error) {
+	claimed, err = s.keys.ClaimCommand(ctx, commandID, tripID)
+	if err != nil || claimed {
+		return uuid.Nil, claimed, err
+	}
+
+	existingTripID, err = s.keys.FetchCommandTripID(ctx, commandID)
+	if err != nil {
+		return uuid.Nil, false, err
+	}
+
+	return existingTripID, false, nil
+}
