@@ -112,3 +112,74 @@ func errorIs(target error) assert.ErrorAssertionFunc {
 		return assert.ErrorIs(t, err, target, msgAndArgs...)
 	}
 }
+
+func TestService_ClaimCommand(t *testing.T) {
+	commandID := uuid.MustParse("00000000-0000-4000-8000-000000000001")
+	tripID := uuid.MustParse("00000000-0000-4000-8000-000000000002")
+	existingTripID := uuid.MustParse("00000000-0000-4000-8000-000000000003")
+
+	tests := []struct {
+		name        string
+		setup       func(repo *Mockrepository)
+		wantTripID  uuid.UUID
+		wantClaimed bool
+		wantErr     assert.ErrorAssertionFunc
+	}{
+		{
+			name: "успех, команда обрабатывается впервые",
+			setup: func(repo *Mockrepository) {
+				repo.EXPECT().ClaimCommand(gomock.Any(), commandID, tripID).Return(true, nil)
+			},
+			wantTripID:  uuid.Nil,
+			wantClaimed: true,
+			wantErr:     assert.NoError,
+		},
+		{
+			name: "повтор возвращает поездку, созданную по этой команде",
+			setup: func(repo *Mockrepository) {
+				repo.EXPECT().ClaimCommand(gomock.Any(), commandID, tripID).Return(false, nil)
+				repo.EXPECT().FetchCommandTripID(gomock.Any(), commandID).Return(existingTripID, nil)
+			},
+			wantTripID:  existingTripID,
+			wantClaimed: false,
+			wantErr:     assert.NoError,
+		},
+		{
+			name: "ошибка репозитория при занятии команды",
+			setup: func(repo *Mockrepository) {
+				repo.EXPECT().ClaimCommand(gomock.Any(), commandID, tripID).Return(false, assert.AnError)
+			},
+			wantTripID:  uuid.Nil,
+			wantClaimed: false,
+			wantErr: func(t assert.TestingT, err error, msgAndArgs ...any) bool {
+				return assert.ErrorIs(t, err, assert.AnError, msgAndArgs...)
+			},
+		},
+		{
+			name: "ошибка репозитория при чтении команды",
+			setup: func(repo *Mockrepository) {
+				repo.EXPECT().ClaimCommand(gomock.Any(), commandID, tripID).Return(false, nil)
+				repo.EXPECT().FetchCommandTripID(gomock.Any(), commandID).Return(uuid.Nil, assert.AnError)
+			},
+			wantTripID:  uuid.Nil,
+			wantClaimed: false,
+			wantErr: func(t assert.TestingT, err error, msgAndArgs ...any) bool {
+				return assert.ErrorIs(t, err, assert.AnError, msgAndArgs...)
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			repo := NewMockrepository(ctrl)
+			tt.setup(repo)
+
+			gotTripID, gotClaimed, err := idempotency.New(repo, time.Hour).ClaimCommand(context.Background(), commandID, tripID)
+
+			tt.wantErr(t, err)
+			assert.Equal(t, tt.wantTripID, gotTripID)
+			assert.Equal(t, tt.wantClaimed, gotClaimed)
+		})
+	}
+}

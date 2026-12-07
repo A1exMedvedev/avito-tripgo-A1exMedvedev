@@ -18,12 +18,13 @@ type Usecase struct {
 	trips   tripRepository
 	tx      txManager
 	metrics metrics
+	events  events
 	log     logger
 	now     func() time.Time
 }
 
-func New(trips tripRepository, tx txManager, m metrics, log logger, now func() time.Time) *Usecase {
-	return &Usecase{trips: trips, tx: tx, metrics: m, log: log, now: now}
+func New(trips tripRepository, tx txManager, m metrics, e events, log logger, now func() time.Time) *Usecase {
+	return &Usecase{trips: trips, tx: tx, metrics: m, events: e, log: log, now: now}
 }
 
 func (u *Usecase) Do(ctx context.Context, id uuid.UUID) (trip.Trip, error) {
@@ -59,6 +60,13 @@ func (u *Usecase) Do(ctx context.Context, id uuid.UUID) (trip.Trip, error) {
 
 	u.metrics.TripCompleted(ctx)
 	u.log.InfoContext(ctx, "trip completed", slog.String("trip_id", t.ID.String()))
+
+	if err := u.events.TripCompleted(ctx, t); err != nil {
+		u.log.ErrorContext(ctx, "publish trip completed event failed",
+			slog.String("trip_id", t.ID.String()),
+			slog.Any("error", err),
+		)
+	}
 
 	return t, nil
 }

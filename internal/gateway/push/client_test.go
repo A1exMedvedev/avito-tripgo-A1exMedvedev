@@ -2,24 +2,37 @@ package push_test
 
 import (
 	"context"
-	"encoding/json"
-	"net/http"
-	"net/http/httptest"
+	"net"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/propagation"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
 	"go.uber.org/goleak"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/gateway/push"
+	pushv1 "github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/generated/push/v1"
 )
 
 func TestMain(m *testing.M) {
 	goleak.VerifyTestMain(m)
+}
+
+type pushServer struct {
+	pushv1.UnimplementedPushServiceServer
+
+	send func(ctx context.Context, req *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error)
+}
+
+func (s *pushServer) SendPush(ctx context.Context, req *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+	return s.send(ctx, req)
 }
 
 func TestClient_RequestPosition(t *testing.T) {
@@ -28,113 +41,119 @@ func TestClient_RequestPosition(t *testing.T) {
 
 	tests := []struct {
 		name    string
-		handler http.HandlerFunc
-		block   bool
-		closed  bool
+		send    func(t *testing.T) func(ctx context.Context, req *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error)
 		wantErr assert.ErrorAssertionFunc
 	}{
 		{
 			name: "успех, команда принята",
-			handler: func(w http.ResponseWriter, r *http.Request) {
-				var body map[string]any
-				if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&body)) {
-					return
+			send: func(t *testing.T) func(context.Context, *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+				return func(_ context.Context, req *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+					assert.Equal(t, pushv1.PushKind_PUSH_KIND_REQUEST_POSITION, req.GetKind())
+					assert.Equal(t, driverID.String(), req.GetRecipientId())
+					assert.Equal(t, map[string]string{"trip_id": tripID.String()}, req.GetData())
+					assert.NotEmpty(t, req.GetRequestId())
+
+					return &pushv1.SendPushResponse{MessageId: "1"}, nil
 				}
-
-				assert.Equal(t, "/api/v1/push", r.URL.Path)
-				assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
-				assert.Equal(t, "REQUEST_POSITION", body["kind"])
-				assert.Equal(t, driverID.String(), body["recipient_id"])
-				assert.Equal(t, map[string]any{"trip_id": tripID.String()}, body["data"])
-				assert.NotEmpty(t, body["request_id"])
-
-				w.WriteHeader(http.StatusAccepted)
-				_, _ = w.Write([]byte(`{"message_id":"1","accepted_at":"2026-08-24T12:00:00Z"}`))
 			},
 			wantErr: assert.NoError,
 		},
 		{
-			name:    "400 — запрос отклонён",
-			handler: func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusBadRequest) },
-			wantErr: errorIs(push.ErrRejected),
-		},
-		{
-			name:    "429 — запрос отклонён",
-			handler: func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTooManyRequests) },
-			wantErr: errorIs(push.ErrRejected),
-		},
-		{
-			name:    "503 — сервис недоступен",
-			handler: func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) },
+			name:    "UNAVAILABLE",
+			send:    reply(codes.Unavailable),
 			wantErr: errorIs(push.ErrUnavailable),
 		},
 		{
-			name:  "таймаут ответа",
-			block: true,
-			wantErr: func(t assert.TestingT, err error, msgAndArgs ...any) bool {
-				return assert.Error(t, err, msgAndArgs...) &&
-					assert.NotErrorIs(t, err, push.ErrRejected, msgAndArgs...) &&
-					assert.NotErrorIs(t, err, push.ErrUnavailable, msgAndArgs...)
-			},
+			name:    "RESOURCE_EXHAUSTED",
+			send:    reply(codes.ResourceExhausted),
+			wantErr: errorIs(push.ErrRateLimited),
 		},
 		{
-			name:    "ошибка транспорта отличается от ответов с кодом",
-			handler: func(http.ResponseWriter, *http.Request) {},
-			closed:  true,
-			wantErr: func(t assert.TestingT, err error, msgAndArgs ...any) bool {
-				return assert.Error(t, err, msgAndArgs...) &&
-					assert.NotErrorIs(t, err, push.ErrRejected, msgAndArgs...) &&
-					assert.NotErrorIs(t, err, push.ErrUnavailable, msgAndArgs...)
+			name:    "DEADLINE_EXCEEDED от сервиса",
+			send:    reply(codes.DeadlineExceeded),
+			wantErr: errorIs(push.ErrDeadlineExceeded),
+		},
+		{
+			name:    "INVALID_ARGUMENT — запрос отклонён",
+			send:    reply(codes.InvalidArgument),
+			wantErr: errorIs(push.ErrRejected),
+		},
+		{
+			name: "сервис не ответил за таймаут",
+			send: func(*testing.T) func(context.Context, *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+				return func(ctx context.Context, _ *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
 			},
+			wantErr: errorIs(push.ErrDeadlineExceeded),
+		},
+		{
+			name:    "прочие коды не путаются с известными",
+			send:    reply(codes.Internal),
+			wantErr: notKnown,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			handler := tt.handler
-			release := make(chan struct{})
-
-			if tt.block {
-				handler = func(http.ResponseWriter, *http.Request) { <-release }
-			}
-
-			server := httptest.NewServer(handler)
-			if tt.closed {
-				server.Close()
-			} else {
-				t.Cleanup(server.Close)
-			}
-
-			client := push.New(server.URL, 200*time.Millisecond, tracenoop.NewTracerProvider(), propagation.TraceContext{})
-			t.Cleanup(client.Close)
+			client := newClient(t, &pushServer{send: tt.send(t)})
 
 			err := client.RequestPosition(context.Background(), driverID, tripID)
-			close(release)
 
 			tt.wantErr(t, err)
 		})
 	}
 }
 
-func TestClient_RespectsContext(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusAccepted)
-	}))
-	t.Cleanup(server.Close)
+func newClient(t *testing.T, srv pushv1.PushServiceServer) *push.Client {
+	t.Helper()
 
-	client := push.New(server.URL, time.Second, tracenoop.NewTracerProvider(), propagation.TraceContext{})
-	t.Cleanup(client.Close)
+	lis, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+	server := grpc.NewServer()
+	pushv1.RegisterPushServiceServer(server, srv)
 
-	err := client.RequestPosition(ctx, uuid.New(), uuid.New())
+	served := make(chan struct{})
 
-	require.ErrorIs(t, err, context.Canceled)
+	go func() {
+		defer close(served)
+
+		_ = server.Serve(lis)
+	}()
+
+	client, err := push.New(lis.Addr().String(), 200*time.Millisecond,
+		tracenoop.NewTracerProvider(), metricnoop.NewMeterProvider(), propagation.TraceContext{})
+	require.NoError(t, err)
+
+	t.Cleanup(func() {
+		assert.NoError(t, client.Close())
+		server.Stop()
+		<-served
+	})
+
+	return client
+}
+
+func reply(code codes.Code) func(*testing.T) func(context.Context, *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+	return func(*testing.T) func(context.Context, *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+		return func(context.Context, *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+			return nil, status.Error(code, "stub")
+		}
+	}
 }
 
 func errorIs(target error) assert.ErrorAssertionFunc {
 	return func(t assert.TestingT, err error, msgAndArgs ...any) bool {
 		return assert.ErrorIs(t, err, target, msgAndArgs...)
 	}
+}
+
+func notKnown(t assert.TestingT, err error, msgAndArgs ...any) bool {
+	return assert.Error(t, err, msgAndArgs...) &&
+		assert.NotErrorIs(t, err, push.ErrUnavailable, msgAndArgs...) &&
+		assert.NotErrorIs(t, err, push.ErrDeadlineExceeded, msgAndArgs...) &&
+		assert.NotErrorIs(t, err, push.ErrRateLimited, msgAndArgs...) &&
+		assert.NotErrorIs(t, err, push.ErrRejected, msgAndArgs...)
 }

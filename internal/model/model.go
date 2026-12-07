@@ -11,6 +11,7 @@ import (
 type CreateTripInput struct {
 	Params         trip.Params
 	IdempotencyKey *uuid.UUID
+	CommandID      *uuid.UUID
 }
 
 type CreateTripResult struct {
@@ -43,4 +44,18 @@ type StaleTrip struct {
 	ID         uuid.UUID
 	DriverID   uuid.UUID
 	LastSeenAt time.Time
+}
+
+type Message struct {
+	Topic     string
+	Partition int32
+	Offset    int64
+	Key       []byte
+	Value     []byte
+	Headers   []Header
+}
+
+type Header struct {
+	Key   string
+	Value []byte
 }

@@ -5,15 +5,18 @@ import (
 	"fmt"
 	"log/slog"
 
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 )
 
 const meterName = "github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/infra/telemetry"
 
 type TripMetrics struct {
-	created        metric.Int64Counter
-	completed      metric.Int64Counter
-	positionsSaved metric.Int64Counter
+	created          metric.Int64Counter
+	completed        metric.Int64Counter
+	positionsSaved   metric.Int64Counter
+	eventsPublished  metric.Int64Counter
+	commandsConsumed metric.Int64Counter
 }
 
 func NewTripMetrics(mp metric.MeterProvider) (*TripMetrics, error) {
@@ -43,7 +46,29 @@ func NewTripMetrics(mp metric.MeterProvider) (*TripMetrics, error) {
 		return nil, fmt.Errorf("create tripgo.positions.saved: %w", err)
 	}
 
-	return &TripMetrics{created: created, completed: completed, positionsSaved: positionsSaved}, nil
+	eventsPublished, err := meter.Int64Counter("tripgo.events.published",
+		metric.WithUnit("{event}"),
+		metric.WithDescription("Number of published events by result"),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create tripgo.events.published: %w", err)
+	}
+
+	commandsConsumed, err := meter.Int64Counter("tripgo.commands.consumed",
+		metric.WithUnit("{command}"),
+		metric.WithDescription("Number of consumed commands by processing result"),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create tripgo.commands.consumed: %w", err)
+	}
+
+	return &TripMetrics{
+		created:          created,
+		completed:        completed,
+		positionsSaved:   positionsSaved,
+		eventsPublished:  eventsPublished,
+		commandsConsumed: commandsConsumed,
+	}, nil
 }
 
 func (m *TripMetrics) TripCreated(ctx context.Context) {
@@ -56,6 +81,17 @@ func (m *TripMetrics) TripCompleted(ctx context.Context) {
 
 func (m *TripMetrics) PositionSaved(ctx context.Context) {
 	m.positionsSaved.Add(ctx, 1)
+}
+
+func (m *TripMetrics) EventPublished(ctx context.Context, eventType, result string) {
+	m.eventsPublished.Add(ctx, 1, metric.WithAttributes(
+		attribute.String("event_type", eventType),
+		attribute.String("result", result),
+	))
+}
+
+func (m *TripMetrics) CommandConsumed(ctx context.Context, result string) {
+	m.commandsConsumed.Add(ctx, 1, metric.WithAttributes(attribute.String("result", result)))
 }
 
 func RegisterActiveTrips(mp metric.MeterProvider, countActive func(ctx context.Context) (int64, error), log *slog.Logger) error {
