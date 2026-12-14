@@ -2,12 +2,13 @@ package kafka
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
-	"sync/atomic"
 	"time"
 
+	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -16,9 +17,11 @@ import (
 )
 
 const (
-	maxPollRecords      = 100
-	partitionBufferSize = 4
-	offsetUnknown       = -1
+	maxPollRecords = 100
+	pauseAt        = 100
+	resumeAt       = 50
+	retryDelay     = time.Second
+	maxRetryDelay  = 30 * time.Second
 )
 
 type ConsumerConfig struct {
@@ -30,6 +33,9 @@ type ConsumerConfig struct {
 
 type Consumer struct {
 	client  *kgo.Client
+	admin   *kadm.Client
+	topic   string
+	group   string
 	handler handler
 	log     logger
 	tracer  trace.Tracer
@@ -43,15 +49,20 @@ type Consumer struct {
 }
 
 type partition struct {
-	records       chan []*kgo.Record
-	quit          chan struct{}
-	done          chan struct{}
-	highWatermark atomic.Int64
-	next          atomic.Int64
+	id   int32
+	wake chan struct{}
+	quit chan struct{}
+	done chan struct{}
+
+	mu      sync.Mutex
+	pending []*kgo.Record
+	paused  bool
 }
 
 func NewConsumer(cfg ConsumerConfig, h handler, tp trace.TracerProvider, mp metric.MeterProvider, log logger) (*Consumer, error) {
 	c := &Consumer{
+		topic:      cfg.Topic,
+		group:      cfg.Group,
 		handler:    h,
 		log:        log,
 		tracer:     tp.Tracer(instrumentationName),
@@ -75,14 +86,12 @@ func NewConsumer(cfg ConsumerConfig, h handler, tp trace.TracerProvider, mp metr
 	}
 
 	c.client = client
+	c.admin = kadm.NewClient(client)
 
 	_, err = mp.Meter(instrumentationName).Int64ObservableGauge("tripgo.consumer.lag",
 		metric.WithUnit("{message}"),
-		metric.WithDescription("Number of messages in assigned partitions that are not processed yet"),
-		metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
-			o.Observe(c.lag())
-			return nil
-		}),
+		metric.WithDescription("Number of messages in the topic that are not committed by the consumer group"),
+		metric.WithInt64Callback(c.observeLag),
 	)
 	if err != nil {
 		client.Close()
@@ -144,15 +153,13 @@ func (c *Consumer) poll(ctx context.Context) {
 			)
 		})
 
-		fetches.EachPartition(func(p kgo.FetchTopicPartition) {
-			c.dispatch(ctx, p)
-		})
+		fetches.EachPartition(c.dispatch)
 
 		c.client.AllowRebalance()
 	}
 }
 
-func (c *Consumer) dispatch(ctx context.Context, p kgo.FetchTopicPartition) {
+func (c *Consumer) dispatch(p kgo.FetchTopicPartition) {
 	if len(p.Records) == 0 {
 		return
 	}
@@ -165,13 +172,18 @@ func (c *Consumer) dispatch(ctx context.Context, p kgo.FetchTopicPartition) {
 		return
 	}
 
-	pc.highWatermark.Store(p.HighWatermark)
-	pc.next.CompareAndSwap(offsetUnknown, p.Records[0].Offset)
+	pc.mu.Lock()
+	pc.pending = append(pc.pending, p.Records...)
+
+	if !pc.paused && len(pc.pending) >= pauseAt {
+		pc.paused = true
+		c.client.PauseFetchPartitions(map[string][]int32{c.topic: {pc.id}})
+	}
+	pc.mu.Unlock()
 
 	select {
-	case pc.records <- p.Records:
-	case <-pc.done:
-	case <-ctx.Done():
+	case pc.wake <- struct{}{}:
+	default:
 	}
 }
 
@@ -182,11 +194,11 @@ func (c *Consumer) assigned(_ context.Context, _ *kgo.Client, assigned map[strin
 	for _, partitions := range assigned {
 		for _, p := range partitions {
 			pc := &partition{
-				records: make(chan []*kgo.Record, partitionBufferSize),
-				quit:    make(chan struct{}),
-				done:    make(chan struct{}),
+				id:   p,
+				wake: make(chan struct{}, 1),
+				quit: make(chan struct{}),
+				done: make(chan struct{}),
 			}
-			pc.next.Store(offsetUnknown)
 			c.partitions[p] = pc
 
 			go c.work(pc)
@@ -246,33 +258,69 @@ func (c *Consumer) stopPartitions(ctx context.Context, partitions []*partition) 
 
 func (c *Consumer) work(pc *partition) {
 	defer close(pc.done)
+	defer c.resume(pc)
 
 	for {
 		select {
 		case <-pc.quit:
 			return
-		case records := <-pc.records:
-			for _, r := range records {
-				select {
-				case <-pc.quit:
-					return
-				default:
-				}
+		default:
+		}
 
-				if err := c.process(r); err != nil {
-					c.log.ErrorContext(c.baseContext(), "kafka partition stopped: message is neither processed nor sent to DLQ",
-						slog.String("topic", r.Topic),
-						slog.Int("partition", int(r.Partition)),
-						slog.Int64("offset", r.Offset),
-						slog.Any("error", err),
-					)
-
-					return
-				}
-
-				pc.next.Store(r.Offset + 1)
+		r := pc.next()
+		if r == nil {
+			select {
+			case <-pc.quit:
+				return
+			case <-pc.wake:
+				continue
 			}
 		}
+
+		if !c.processUntilDone(pc, r) {
+			return
+		}
+
+		if pc.pop() {
+			c.resume(pc)
+		}
+	}
+}
+
+func (c *Consumer) processUntilDone(pc *partition, r *kgo.Record) bool {
+	delay := retryDelay
+
+	for {
+		err := c.process(r)
+		if err == nil {
+			return true
+		}
+
+		c.log.ErrorContext(c.baseContext(), "message is neither processed nor sent to DLQ, partition is waiting for retry",
+			slog.String("topic", r.Topic),
+			slog.Int("partition", int(r.Partition)),
+			slog.Int64("offset", r.Offset),
+			slog.Duration("retry_in", delay),
+			slog.Any("error", err),
+		)
+
+		select {
+		case <-pc.quit:
+			return false
+		case <-time.After(delay):
+		}
+
+		delay = min(delay*2, maxRetryDelay)
+	}
+}
+
+func (c *Consumer) resume(pc *partition) {
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+
+	if pc.paused {
+		pc.paused = false
+		c.client.ResumeFetchPartitions(map[string][]int32{c.topic: {pc.id}})
 	}
 }
 
@@ -318,22 +366,46 @@ func (c *Consumer) baseContext() context.Context {
 	return c.base
 }
 
-func (c *Consumer) lag() int64 {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+func (c *Consumer) observeLag(ctx context.Context, o metric.Int64Observer) error {
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
 
-	var total int64
-
-	for _, pc := range c.partitions {
-		next := pc.next.Load()
-		if next == offsetUnknown {
-			continue
-		}
-
-		if lag := pc.highWatermark.Load() - next; lag > 0 {
-			total += lag
-		}
+	lags, err := c.admin.Lag(ctx, c.group)
+	if err == nil {
+		err = lags.Error()
 	}
 
-	return total
+	if errors.Is(err, kgo.ErrClientClosed) {
+		return nil
+	}
+
+	if err != nil {
+		c.log.WarnContext(ctx, "kafka consumer group lag is not available", slog.Any("error", err))
+		return nil
+	}
+
+	o.Observe(lags[c.group].Lag.TotalByTopic()[c.topic].Lag)
+
+	return nil
+}
+
+func (pc *partition) next() *kgo.Record {
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+
+	if len(pc.pending) == 0 {
+		return nil
+	}
+
+	return pc.pending[0]
+}
+
+func (pc *partition) pop() bool {
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+
+	pc.pending[0] = nil
+	pc.pending = pc.pending[1:]
+
+	return pc.paused && len(pc.pending) <= resumeAt
 }

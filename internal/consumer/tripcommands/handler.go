@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/domain/trip"
 	"github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/model"
 )
@@ -64,6 +66,14 @@ func (h *Handler) process(ctx context.Context, m model.Message) (string, error) 
 	cmd, err := decode(m.Value)
 	if err != nil {
 		return "", err
+	}
+
+	if key, err := uuid.ParseBytes(m.Key); err != nil || key != cmd.DriverID {
+		h.log.WarnContext(ctx, "command key does not match driver_id",
+			slog.String("key", string(m.Key)),
+			slog.String("driver_id", cmd.DriverID.String()),
+			slog.String("command_id", cmd.CommandID.String()),
+		)
 	}
 
 	res, err := h.usecase.Do(ctx, cmd.input())

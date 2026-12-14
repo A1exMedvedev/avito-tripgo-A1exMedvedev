@@ -104,6 +104,21 @@ func TestHandler_Handle(t *testing.T) {
 			wantErr: assert.NoError,
 		},
 		{
+			name: "ключ не совпадает с driver_id — Warn в лог, команда обработана",
+			in: func() model.Message {
+				m := message(validCommand)
+				m.Key = []byte("5cb72c04-7650-45c9-a79b-bcdba0631e0c")
+
+				return m
+			}(),
+			setup: func(m mocks) {
+				m.log.EXPECT().WarnContext(gomock.Any(), "command key does not match driver_id", gomock.Any())
+				m.usecase.EXPECT().Do(gomock.Any(), wantInput).Return(model.CreateTripResult{Trip: created}, nil)
+				m.metrics.EXPECT().CommandConsumed(gomock.Any(), "ok")
+			},
+			wantErr: assert.NoError,
+		},
+		{
 			name: "повторная доставка того же command_id — duplicate, в DLQ не уходит",
 			in:   message(validCommand),
 			setup: func(m mocks) {
@@ -168,7 +183,7 @@ func TestHandler_Handle(t *testing.T) {
 			wantErr: assert.NoError,
 		},
 		{
-			name: "в DLQ записать не удалось — ошибка, оффсет не коммитится",
+			name: "в DLQ записать не удалось — ошибка возвращается",
 			in:   message(`{"command_id":`),
 			setup: func(m mocks) {
 				m.dlq.EXPECT().Publish(gomock.Any(), gomock.Any()).Return(assert.AnError)
