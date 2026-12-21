@@ -18,12 +18,13 @@ type Usecase struct {
 	trips   tripRepository
 	tx      txManager
 	metrics metrics
+	events  events
 	log     logger
 	now     func() time.Time
 }
 
-func New(trips tripRepository, tx txManager, m metrics, log logger, now func() time.Time) *Usecase {
-	return &Usecase{trips: trips, tx: tx, metrics: m, log: log, now: now}
+func New(trips tripRepository, tx txManager, m metrics, e events, log logger, now func() time.Time) *Usecase {
+	return &Usecase{trips: trips, tx: tx, metrics: m, events: e, log: log, now: now}
 }
 
 func (u *Usecase) Do(ctx context.Context, id uuid.UUID) (trip.Trip, error) {
@@ -45,13 +46,17 @@ func (u *Usecase) Do(ctx context.Context, id uuid.UUID) (trip.Trip, error) {
 			return err
 		}
 
-		return u.trips.SaveStatusChange(ctx, model.StatusChange{
+		if err := u.trips.SaveStatusChange(ctx, model.StatusChange{
 			TripID:    t.ID,
 			From:      new(trip.StatusActive),
 			To:        trip.StatusCompleted,
 			Reason:    reasonFinished,
 			ChangedAt: *t.FinishedAt,
-		})
+		}); err != nil {
+			return err
+		}
+
+		return u.events.TripCompleted(ctx, t)
 	})
 	if err != nil {
 		return trip.Trip{}, fmt.Errorf("finish trip %s: %w", id, err)

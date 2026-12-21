@@ -10,8 +10,18 @@ COVER_PACKAGES = ./internal/domain/...,./internal/usecase/...
 
 .PHONY: generate migrate migrate-down migrate-reset migrate-status run build test test-integration lint fmt docker-build docker-run check-db-url
 
+PROTO_GO_PKG = github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/generated
+PROTO_PUSH_OPT = Mpush/v1/push.proto=$(PROTO_GO_PKG)/push/v1;pushv1
+
 generate:
 	go tool oapi-codegen -config api/oapi-codegen.yaml contracts/openapi/trip-service.openapi.yaml
+	protoc \
+	  --plugin=protoc-gen-go="$$(go tool -n protoc-gen-go)" \
+	  --plugin=protoc-gen-go-grpc="$$(go tool -n protoc-gen-go-grpc)" \
+	  --go_out=internal/generated --go_opt=paths=source_relative --go_opt="$(PROTO_PUSH_OPT)" \
+	  --go-grpc_out=internal/generated --go-grpc_opt=paths=source_relative --go-grpc_opt="$(PROTO_PUSH_OPT)" \
+	  -I contracts/proto \
+	  contracts/proto/trip/v1/trip_service.proto contracts/proto/push/v1/push.proto
 	go generate ./...
 
 migrate: check-db-url
@@ -38,7 +48,7 @@ test:
 	@go tool cover -func=coverage.out | tail -n 1
 
 test-integration:
-	go test -race -count=1 -tags=integration ./internal/repository/...
+	go test -race -count=1 -tags=integration ./internal/...
 
 lint:
 	$(GOLANGCI_LINT) run ./...

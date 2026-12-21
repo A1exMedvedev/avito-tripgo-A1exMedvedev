@@ -22,7 +22,7 @@ type Config struct {
 	StaleAfter    time.Duration
 	Workers       int
 	QueueSize     int
-	PushTimeout   time.Duration
+	TaskTimeout   time.Duration
 }
 
 type task struct {
@@ -246,7 +246,7 @@ func (p *Pool) handle(ctx context.Context, t task) {
 	)
 	defer span.End()
 
-	reqCtx, cancel := context.WithTimeout(ctx, p.cfg.PushTimeout)
+	reqCtx, cancel := context.WithTimeout(ctx, p.cfg.TaskTimeout)
 	defer cancel()
 
 	started := time.Now()

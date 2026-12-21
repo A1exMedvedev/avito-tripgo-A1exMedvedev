@@ -43,6 +43,21 @@ func (m *Mockrepository) EXPECT() *MockrepositoryMockRecorder {
 	return m.recorder
 }
 
+// ClaimCommand mocks base method.
+func (m *Mockrepository) ClaimCommand(ctx context.Context, commandID, tripID uuid.UUID) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ClaimCommand", ctx, commandID, tripID)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ClaimCommand indicates an expected call of ClaimCommand.
+func (mr *MockrepositoryMockRecorder) ClaimCommand(ctx, commandID, tripID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ClaimCommand", reflect.TypeOf((*Mockrepository)(nil).ClaimCommand), ctx, commandID, tripID)
+}
+
 // ClaimIdempotencyKey mocks base method.
 func (m *Mockrepository) ClaimIdempotencyKey(ctx context.Context, k model.IdempotencyKey, expiredBefore time.Time) (bool, error) {
 	m.ctrl.T.Helper()
@@ -56,6 +71,21 @@ func (m *Mockrepository) ClaimIdempotencyKey(ctx context.Context, k model.Idempo
 func (mr *MockrepositoryMockRecorder) ClaimIdempotencyKey(ctx, k, expiredBefore any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ClaimIdempotencyKey", reflect.TypeOf((*Mockrepository)(nil).ClaimIdempotencyKey), ctx, k, expiredBefore)
+}
+
+// FetchCommandTripID mocks base method.
+func (m *Mockrepository) FetchCommandTripID(ctx context.Context, commandID uuid.UUID) (uuid.UUID, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "FetchCommandTripID", ctx, commandID)
+	ret0, _ := ret[0].(uuid.UUID)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// FetchCommandTripID indicates an expected call of FetchCommandTripID.
+func (mr *MockrepositoryMockRecorder) FetchCommandTripID(ctx, commandID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "FetchCommandTripID", reflect.TypeOf((*Mockrepository)(nil).FetchCommandTripID), ctx, commandID)
 }
 
 // FetchIdempotencyKey mocks base method.

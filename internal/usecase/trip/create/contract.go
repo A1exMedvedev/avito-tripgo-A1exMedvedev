@@ -19,6 +19,7 @@ type (
 
 	idempotency interface {
 		Claim(ctx context.Context, k model.IdempotencyKey) (existingTripID uuid.UUID, claimed bool, err error)
+		ClaimCommand(ctx context.Context, commandID, tripID uuid.UUID) (existingTripID uuid.UUID, claimed bool, err error)
 	}
 
 	txManager interface {

@@ -59,23 +59,16 @@ func (u *Usecase) Do(ctx context.Context, in model.CreateTripInput) (model.Creat
 	replayed := false
 
 	err = u.tx.Do(ctx, func(ctx context.Context) error {
-		if in.IdempotencyKey != nil {
-			existing, claimed, err := u.idempotency.Claim(ctx, model.IdempotencyKey{
-				Key:         *in.IdempotencyKey,
-				RequestHash: hashParams(in.Params),
-				TripID:      t.ID,
-				CreatedAt:   t.StartedAt,
-			})
-			if err != nil {
-				return err
-			}
+		existing, claimed, err := u.claim(ctx, in, t)
+		if err != nil {
+			return err
+		}
 
-			if !claimed {
-				t, err = u.trips.Fetch(ctx, existing)
-				replayed = true
+		if !claimed {
+			t, err = u.trips.Fetch(ctx, existing)
+			replayed = true
 
-				return err
-			}
+			return err
 		}
 
 		if err := u.trips.Save(ctx, t); err != nil {
@@ -99,6 +92,22 @@ func (u *Usecase) Do(ctx context.Context, in model.CreateTripInput) (model.Creat
 	}
 
 	return model.CreateTripResult{Trip: t, Replayed: replayed}, nil
+}
+
+func (u *Usecase) claim(ctx context.Context, in model.CreateTripInput, t trip.Trip) (existingTripID uuid.UUID, claimed bool, err error) {
+	switch {
+	case in.CommandID != nil:
+		return u.idempotency.ClaimCommand(ctx, *in.CommandID, t.ID)
+	case in.IdempotencyKey != nil:
+		return u.idempotency.Claim(ctx, model.IdempotencyKey{
+			Key:         *in.IdempotencyKey,
+			RequestHash: hashParams(in.Params),
+			TripID:      t.ID,
+			CreatedAt:   t.StartedAt,
+		})
+	default:
+		return uuid.Nil, true, nil
+	}
 }
 
 func hashParams(p trip.Params) []byte {
