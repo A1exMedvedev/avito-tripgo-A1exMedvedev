@@ -67,7 +67,7 @@ func newFixture(t *testing.T, workers, queueSize int) *fixture {
 			StaleAfter:    time.Minute,
 			Workers:       workers,
 			QueueSize:     queueSize,
-			PushTimeout:   time.Second,
+			TaskTimeout:   time.Second,
 		},
 		f.trips, f.push, f.clock,
 		tracenoop.NewTracerProvider(),

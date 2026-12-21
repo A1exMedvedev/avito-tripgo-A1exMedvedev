@@ -8,8 +8,12 @@ import (
 )
 
 type (
+	outbox interface {
+		Save(ctx context.Context, e model.OutboxEvent) error
+	}
+
 	producer interface {
-		Publish(ctx context.Context, m model.Message) error
+		PublishBatch(ctx context.Context, messages []model.Message) []error
 	}
 
 	metrics interface {

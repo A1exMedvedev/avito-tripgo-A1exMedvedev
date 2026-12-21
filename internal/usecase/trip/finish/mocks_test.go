@@ -222,23 +222,6 @@ func (m *Mocklogger) EXPECT() *MockloggerMockRecorder {
 	return m.recorder
 }
 
-// ErrorContext mocks base method.
-func (m *Mocklogger) ErrorContext(ctx context.Context, msg string, args ...any) {
-	m.ctrl.T.Helper()
-	varargs := []any{ctx, msg}
-	for _, a := range args {
-		varargs = append(varargs, a)
-	}
-	m.ctrl.Call(m, "ErrorContext", varargs...)
-}
-
-// ErrorContext indicates an expected call of ErrorContext.
-func (mr *MockloggerMockRecorder) ErrorContext(ctx, msg any, args ...any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	varargs := append([]any{ctx, msg}, args...)
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ErrorContext", reflect.TypeOf((*Mocklogger)(nil).ErrorContext), varargs...)
-}
-
 // InfoContext mocks base method.
 func (m *Mocklogger) InfoContext(ctx context.Context, msg string, args ...any) {
 	m.ctrl.T.Helper()

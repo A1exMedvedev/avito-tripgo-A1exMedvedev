@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"log/slog"
+	"math/rand/v2"
 	"os"
 	"sync/atomic"
 	"testing"
@@ -37,6 +38,7 @@ import (
 	"github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/infra/kafka"
 	"github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/infra/postgres"
 	"github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/infra/postgres/transaction"
+	"github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/infra/retry"
 	"github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/infra/telemetry"
 	"github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/model"
 	triprepo "github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/repository/trip"
@@ -45,12 +47,8 @@ import (
 )
 
 const (
-	migrationsDir    = "../../../migrations"
-	timeout          = 5 * time.Second
-	integrationTopic = "trip.commands.v1"
-	integrationDLQ   = "trip.commands.v1.dlq"
-	retryTopic       = "trip.commands.v1.retry"
-	retryDLQ         = "trip.commands.v1.retry.dlq"
+	migrationsDir = "../../../migrations"
+	timeout       = 5 * time.Second
 )
 
 var (
@@ -104,11 +102,6 @@ func run(m *testing.M) int {
 
 	brokers = []string{seed}
 
-	if err := createTopics(ctx); err != nil {
-		log.Printf("create topics: %v", err)
-		return 1
-	}
-
 	dsn, err := pg.ConnectionString(ctx, "sslmode=disable")
 	if err != nil {
 		log.Printf("connection string: %v", err)
@@ -137,30 +130,6 @@ func run(m *testing.M) int {
 	return m.Run()
 }
 
-func createTopics(ctx context.Context) error {
-	client, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
-	if err != nil {
-		return err
-	}
-	defer client.Close()
-
-	resp, err := kadm.NewClient(client).CreateTopics(ctx, 3, 1, nil, integrationTopic)
-	if err != nil {
-		return err
-	}
-
-	if err := resp.Error(); err != nil {
-		return err
-	}
-
-	resp, err = kadm.NewClient(client).CreateTopics(ctx, 1, 1, nil, integrationDLQ, retryTopic, retryDLQ)
-	if err != nil {
-		return err
-	}
-
-	return resp.Error()
-}
-
 func migrate(dsn string) error {
 	db, err := sql.Open("pgx", dsn)
 	if err != nil {
@@ -179,6 +148,7 @@ func migrate(dsn string) error {
 
 func TestConsumer_CommandFromTopicCreatesTripOnce(t *testing.T) {
 	ctx := context.Background()
+	topic, dlqTopic := createTopic(t, 3), createTopic(t, 1)
 	log := slog.New(slog.DiscardHandler)
 
 	metrics, err := telemetry.NewTripMetrics(metricnoop.NewMeterProvider())
@@ -189,13 +159,13 @@ func TestConsumer_CommandFromTopicCreatesTripOnce(t *testing.T) {
 	now := func() time.Time { return time.Now().UTC().Truncate(time.Microsecond) }
 	uc := create.New(trips, idempotency.New(trips, time.Hour), txm, metrics, log, now, uuid.NewV7)
 
-	producer, err := kafka.NewProducer(brokers, timeout, tracenoop.NewTracerProvider(), metricnoop.NewMeterProvider())
-	require.NoError(t, err)
-	t.Cleanup(producer.Close)
+	backoff := retry.NewBackoff(retry.BackoffConfig{Initial: 100 * time.Millisecond, Max: time.Second, Multiplier: 2}, rand.Float64)
+	producer := newProducer(t, backoff)
 
 	consumer, err := kafka.NewConsumer(
-		kafka.ConsumerConfig{Brokers: brokers, Topic: integrationTopic, Group: "trip-service-it", RequestTimeout: timeout},
-		tripcommands.New(uc, producer, integrationDLQ, metrics, log, now),
+		kafka.ConsumerConfig{Brokers: brokers, Topic: topic, Group: topic, RequestTimeout: timeout},
+		tripcommands.New(uc, producer, dlqTopic, metrics, log, now),
+		backoff,
 		tracenoop.NewTracerProvider(),
 		metricnoop.NewMeterProvider(),
 		log,
@@ -214,7 +184,7 @@ func TestConsumer_CommandFromTopicCreatesTripOnce(t *testing.T) {
 	marker := command(uuid.New(), markerDriverID)
 
 	for _, value := range []string{valid, valid, broken, marker} {
-		require.NoError(t, produce(ctx, integrationTopic, driverID.String(), value))
+		require.NoError(t, produce(ctx, topic, driverID.String(), value))
 	}
 
 	require.Eventually(t, func() bool { return countTrips(t, markerDriverID) == 1 }, 30*time.Second, 100*time.Millisecond,
@@ -222,7 +192,7 @@ func TestConsumer_CommandFromTopicCreatesTripOnce(t *testing.T) {
 
 	assert.Equal(t, 1, countTrips(t, driverID), "повторная доставка того же command_id не создала вторую поездку")
 
-	dead := consumeOne(t, integrationDLQ)
+	dead := consumeOne(t, dlqTopic)
 	assert.Equal(t, broken, string(dead.Value))
 	assert.Equal(t, driverID.String(), string(dead.Key))
 
@@ -233,7 +203,7 @@ func TestConsumer_CommandFromTopicCreatesTripOnce(t *testing.T) {
 
 	assert.Equal(t, tripcommands.ReasonInvalidMessage, headers["dlq.reason"])
 	assert.NotEmpty(t, headers["dlq.error"])
-	assert.Equal(t, integrationTopic, headers["dlq.original_topic"])
+	assert.Equal(t, topic, headers["dlq.original_topic"])
 	assert.NotEmpty(t, headers["dlq.original_partition"])
 	assert.NotEmpty(t, headers["dlq.original_offset"])
 	assert.NotEmpty(t, headers["dlq.occurred_at"])
@@ -241,6 +211,7 @@ func TestConsumer_CommandFromTopicCreatesTripOnce(t *testing.T) {
 
 func TestConsumer_DLQUnavailable_OffsetNotCommittedUntilRecovered(t *testing.T) {
 	ctx := context.Background()
+	topic, dlqTopic := createTopic(t, 1), createTopic(t, 1)
 	log := slog.New(slog.DiscardHandler)
 
 	metrics, err := telemetry.NewTripMetrics(metricnoop.NewMeterProvider())
@@ -251,9 +222,8 @@ func TestConsumer_DLQUnavailable_OffsetNotCommittedUntilRecovered(t *testing.T) 
 	now := func() time.Time { return time.Now().UTC().Truncate(time.Microsecond) }
 	uc := create.New(trips, idempotency.New(trips, time.Hour), txm, metrics, log, now, uuid.NewV7)
 
-	producer, err := kafka.NewProducer(brokers, timeout, tracenoop.NewTracerProvider(), metricnoop.NewMeterProvider())
-	require.NoError(t, err)
-	t.Cleanup(producer.Close)
+	backoff := retry.NewBackoff(retry.BackoffConfig{Initial: 100 * time.Millisecond, Max: time.Second, Multiplier: 2}, rand.Float64)
+	producer := newProducer(t, backoff)
 
 	dlq := &flakyProducer{next: producer}
 	dlq.failing.Store(true)
@@ -263,8 +233,9 @@ func TestConsumer_DLQUnavailable_OffsetNotCommittedUntilRecovered(t *testing.T) 
 	t.Cleanup(func() { assert.NoError(t, mp.Shutdown(ctx)) })
 
 	consumer, err := kafka.NewConsumer(
-		kafka.ConsumerConfig{Brokers: brokers, Topic: retryTopic, Group: "trip-service-it-retry", RequestTimeout: timeout},
-		tripcommands.New(uc, dlq, retryDLQ, metrics, log, now),
+		kafka.ConsumerConfig{Brokers: brokers, Topic: topic, Group: topic, RequestTimeout: timeout},
+		tripcommands.New(uc, dlq, dlqTopic, metrics, log, now),
+		backoff,
 		tracenoop.NewTracerProvider(),
 		mp,
 		log,
@@ -277,8 +248,8 @@ func TestConsumer_DLQUnavailable_OffsetNotCommittedUntilRecovered(t *testing.T) 
 	driverID := uuid.New()
 	broken := `{"command_id": "not-a-uuid"`
 
-	require.NoError(t, produce(ctx, retryTopic, driverID.String(), broken))
-	require.NoError(t, produce(ctx, retryTopic, driverID.String(), command(uuid.New(), driverID)))
+	require.NoError(t, produce(ctx, topic, driverID.String(), broken))
+	require.NoError(t, produce(ctx, topic, driverID.String(), command(uuid.New(), driverID)))
 
 	require.Eventually(t, func() bool { return dlq.attempts.Load() >= 2 }, 30*time.Second, 100*time.Millisecond,
 		"запись в DLQ повторяется")
@@ -292,7 +263,41 @@ func TestConsumer_DLQUnavailable_OffsetNotCommittedUntilRecovered(t *testing.T) 
 		"после восстановления DLQ партиция продолжила работу без рестарта")
 	require.Eventually(t, func() bool { return consumerLag(t, reader) == 0 }, 30*time.Second, 100*time.Millisecond)
 
-	assert.Equal(t, broken, string(consumeOne(t, retryDLQ).Value))
+	assert.Equal(t, broken, string(consumeOne(t, dlqTopic).Value))
+}
+
+func createTopic(t *testing.T, partitions int32) string {
+	t.Helper()
+
+	client, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
+	require.NoError(t, err)
+	defer client.Close()
+
+	topic := uuid.NewString()
+
+	resp, err := kadm.NewClient(client).CreateTopics(context.Background(), partitions, 1, nil, topic)
+	require.NoError(t, err)
+	require.NoError(t, resp.Error())
+
+	return topic
+}
+
+func newProducer(t *testing.T, backoff *retry.Backoff) *kafka.Producer {
+	t.Helper()
+
+	retrier, err := retry.New("kafka.publish", 3, backoff, metricnoop.NewMeterProvider(), slog.New(slog.DiscardHandler))
+	require.NoError(t, err)
+
+	producer, err := kafka.NewProducer(
+		kafka.ProducerConfig{Brokers: brokers, RequestTimeout: timeout, PublishTimeout: 3 * timeout},
+		retrier,
+		tracenoop.NewTracerProvider(),
+		metricnoop.NewMeterProvider(),
+	)
+	require.NoError(t, err)
+	t.Cleanup(producer.Close)
+
+	return producer
 }
 
 type flakyProducer struct {

@@ -20,8 +20,6 @@ const (
 	maxPollRecords = 100
 	pauseAt        = 100
 	resumeAt       = 50
-	retryDelay     = time.Second
-	maxRetryDelay  = 30 * time.Second
 )
 
 type ConsumerConfig struct {
@@ -37,6 +35,7 @@ type Consumer struct {
 	topic   string
 	group   string
 	handler handler
+	backoff backoff
 	log     logger
 	tracer  trace.Tracer
 	timeout time.Duration
@@ -59,11 +58,12 @@ type partition struct {
 	paused  bool
 }
 
-func NewConsumer(cfg ConsumerConfig, h handler, tp trace.TracerProvider, mp metric.MeterProvider, log logger) (*Consumer, error) {
+func NewConsumer(cfg ConsumerConfig, h handler, b backoff, tp trace.TracerProvider, mp metric.MeterProvider, log logger) (*Consumer, error) {
 	c := &Consumer{
 		topic:      cfg.Topic,
 		group:      cfg.Group,
 		handler:    h,
+		backoff:    b,
 		log:        log,
 		tracer:     tp.Tracer(instrumentationName),
 		timeout:    cfg.RequestTimeout,
@@ -288,13 +288,13 @@ func (c *Consumer) work(pc *partition) {
 }
 
 func (c *Consumer) processUntilDone(pc *partition, r *kgo.Record) bool {
-	delay := retryDelay
-
-	for {
+	for attempt := 0; ; attempt++ {
 		err := c.process(r)
 		if err == nil {
 			return true
 		}
+
+		delay := c.backoff.Delay(attempt)
 
 		c.log.ErrorContext(c.baseContext(), "message is neither processed nor sent to DLQ, partition is waiting for retry",
 			slog.String("topic", r.Topic),
@@ -309,8 +309,6 @@ func (c *Consumer) processUntilDone(pc *partition, r *kgo.Record) bool {
 			return false
 		case <-time.After(delay):
 		}
-
-		delay = min(delay*2, maxRetryDelay)
 	}
 }
 

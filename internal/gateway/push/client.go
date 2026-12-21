@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	pushv1 "github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/generated/push/v1"
@@ -25,17 +26,20 @@ var (
 	ErrDeadlineExceeded = errors.New("push service did not answer in time")
 	ErrRateLimited      = errors.New("push service rate limit exceeded")
 	ErrRejected         = errors.New("push service rejected the request")
+	ErrCanceled         = errors.New("push request was canceled")
 )
 
 type Client struct {
-	conn    *grpc.ClientConn
-	push    pushv1.PushServiceClient
-	timeout time.Duration
+	conn       *grpc.ClientConn
+	push       pushv1.PushServiceClient
+	timeout    time.Duration
+	resilience Resilience
 }
 
 func New(
 	addr string,
 	timeout time.Duration,
+	resilience Resilience,
 	tp trace.TracerProvider,
 	mp metric.MeterProvider,
 	propagator propagation.TextMapPropagator,
@@ -58,24 +62,44 @@ func New(
 		return nil, fmt.Errorf("create push service client: %w", err)
 	}
 
-	return &Client{conn: conn, push: pushv1.NewPushServiceClient(conn), timeout: timeout}, nil
+	return &Client{conn: conn, push: pushv1.NewPushServiceClient(conn), timeout: timeout, resilience: resilience}, nil
 }
 
 func (c *Client) RequestPosition(ctx context.Context, driverID, tripID uuid.UUID) error {
-	ctx, cancel := context.WithTimeout(ctx, c.timeout)
-	defer cancel()
-
-	_, err := c.push.SendPush(ctx, &pushv1.SendPushRequest{
+	req := &pushv1.SendPushRequest{
 		RequestId:   uuid.NewString(),
 		RecipientId: driverID.String(),
 		Kind:        pushv1.PushKind_PUSH_KIND_REQUEST_POSITION,
 		Data:        map[string]string{"trip_id": tripID.String()},
+	}
+
+	err := c.resilience.Retrier.Do(ctx, decide, func(ctx context.Context) error {
+		return c.attempt(ctx, func(ctx context.Context) error { return c.send(ctx, req) })
 	})
 	if err != nil {
-		return fmt.Errorf("send push: %w", classify(err))
+		return fmt.Errorf("send push: %w", err)
 	}
 
 	return nil
+}
+
+func (c *Client) send(ctx context.Context, req *pushv1.SendPushRequest) error {
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+
+	var header, trailer metadata.MD
+
+	_, err := c.push.SendPush(ctx, req, grpc.Header(&header), grpc.Trailer(&trailer))
+	if err == nil {
+		return nil
+	}
+
+	err = classify(err)
+	if after := retryAfter(header, trailer); after > 0 && errors.Is(err, ErrRateLimited) {
+		return &retryAfterError{error: err, after: after}
+	}
+
+	return err
 }
 
 func (c *Client) Close() error {
@@ -97,6 +121,8 @@ func classify(err error) error {
 		return fmt.Errorf("%w: %s", ErrRateLimited, st.Message())
 	case codes.InvalidArgument:
 		return fmt.Errorf("%w: %s", ErrRejected, st.Message())
+	case codes.Canceled:
+		return fmt.Errorf("%w: %s", ErrCanceled, st.Message())
 	default:
 		return err
 	}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"go.opentelemetry.io/otel/metric"
 	"google.golang.org/grpc"
 
 	"github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/config"
@@ -32,12 +34,16 @@ import (
 	httpcreate "github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/http/trip/create"
 	httpfinish "github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/http/trip/finish"
 	httpget "github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/http/trip/get"
+	"github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/infra/breaker"
 	"github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/infra/clock"
 	"github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/infra/kafka"
 	"github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/infra/postgres"
 	"github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/infra/postgres/transaction"
+	"github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/infra/ratelimit"
+	"github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/infra/retry"
 	"github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/infra/telemetry"
 	"github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/producer/tripevents"
+	outboxrepo "github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/repository/outbox"
 	positionrepo "github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/repository/position"
 	triprepo "github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/repository/trip"
 	"github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/service/idempotency"
@@ -46,6 +52,7 @@ import (
 	usecasecreate "github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/usecase/trip/create"
 	usecasefinish "github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/usecase/trip/finish"
 	usecaseget "github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/usecase/trip/get"
+	"github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/worker/outbox"
 	"github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/worker/positions"
 )
 
@@ -55,6 +62,8 @@ type Container struct {
 	pool       *pgxpool.Pool
 	push       *push.Client
 	producer   *kafka.Producer
+	backoff    *retry.Backoff
+	outbox     *outbox.Worker
 	consumer   *kafka.Consumer
 	positions  *positions.Pool
 	server     *http.Server
@@ -87,7 +96,12 @@ func New(ctx context.Context, cfg config.Config) (c *Container, err error) {
 		}
 	}()
 
-	pushClient, err := push.New(cfg.Push.GRPCAddr, cfg.Push.RequestTimeout, tel.TracerProvider, tel.MeterProvider, tel.Propagator)
+	resilience, err := pushResilience(cfg.Push, tel.MeterProvider, log)
+	if err != nil {
+		return nil, err
+	}
+
+	pushClient, err := push.New(cfg.Push.GRPCAddr, cfg.Push.RequestTimeout, resilience, tel.TracerProvider, tel.MeterProvider, tel.Propagator)
 	if err != nil {
 		return nil, err
 	}
@@ -98,7 +112,23 @@ func New(ctx context.Context, cfg config.Config) (c *Container, err error) {
 		}
 	}()
 
-	producer, err := kafka.NewProducer(cfg.Broker.Brokers, cfg.Broker.RequestTimeout, tel.TracerProvider, tel.MeterProvider)
+	brokerBackoff := newBackoff(cfg.Broker.Retry)
+
+	publishRetrier, err := retry.New("kafka.publish", cfg.Broker.Retry.MaxAttempts, brokerBackoff, tel.MeterProvider, log)
+	if err != nil {
+		return nil, err
+	}
+
+	producer, err := kafka.NewProducer(
+		kafka.ProducerConfig{
+			Brokers:        cfg.Broker.Brokers,
+			RequestTimeout: cfg.Broker.RequestTimeout,
+			PublishTimeout: cfg.Broker.PublishTimeout,
+		},
+		publishRetrier,
+		tel.TracerProvider,
+		tel.MeterProvider,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -115,6 +145,7 @@ func New(ctx context.Context, cfg config.Config) (c *Container, err error) {
 		pool:      pool,
 		push:      pushClient,
 		producer:  producer,
+		backoff:   brokerBackoff,
 		grpcAddr:  cfg.GRPC.Addr,
 	}
 
@@ -156,7 +187,7 @@ func (c *Container) wire(cfg config.Config) (http.Handler, error) {
 			StaleAfter:    cfg.Positions.StaleAfter,
 			Workers:       cfg.Positions.Workers,
 			QueueSize:     cfg.Positions.QueueSize,
-			PushTimeout:   cfg.Push.RequestTimeout,
+			TaskTimeout:   cfg.Push.TaskTimeout,
 		},
 		trips,
 		c.push,
@@ -170,11 +201,27 @@ func (c *Container) wire(cfg config.Config) (http.Handler, error) {
 	}
 
 	log := c.log
-	events := tripevents.New(c.producer, cfg.Broker.EventsTopic, metrics, uuid.NewV7, now)
+	outboxEvents := outboxrepo.New(txManager, cfg.DB.QueryTimeout)
+
+	c.outbox, err = outbox.New(
+		outbox.Config{PollInterval: cfg.Outbox.PollInterval, BatchSize: cfg.Outbox.BatchSize},
+		outboxEvents,
+		txManager,
+		tripevents.NewPublisher(c.producer, cfg.Broker.EventsTopic, metrics),
+		c.backoff,
+		clock.Real{},
+		now,
+		c.telemetry.TracerProvider,
+		c.telemetry.MeterProvider,
+		log,
+	)
+	if err != nil {
+		return nil, err
+	}
 
 	createTrip := usecasecreate.New(trips, idempotency.New(trips, cfg.IdempotencyKeyTTL), txManager, metrics, log, now, uuid.NewV7)
 	getTrip := usecaseget.New(trips)
-	finishTrip := usecasefinish.New(trips, txManager, metrics, events, log, now)
+	finishTrip := usecasefinish.New(trips, txManager, metrics, tripevents.NewRecorder(outboxEvents, uuid.NewV7, now), log, now)
 	savePosition := usecasesave.New(trips, tripPositions, txManager, c.positions, metrics, now)
 	listPositions := usecaselist.New(trips, tripPositions)
 
@@ -186,6 +233,7 @@ func (c *Container) wire(cfg config.Config) (http.Handler, error) {
 			RequestTimeout: cfg.Broker.RequestTimeout,
 		},
 		tripcommands.New(createTrip, c.producer, cfg.Broker.CommandsDLQTopic, metrics, log, now),
+		c.backoff,
 		c.telemetry.TracerProvider,
 		c.telemetry.MeterProvider,
 		log,
@@ -240,6 +288,7 @@ func (c *Container) Start(ctx context.Context) <-chan error {
 
 	c.positions.Start(ctx)
 	c.consumer.Start(ctx)
+	c.outbox.Start(ctx)
 
 	go func() {
 		c.log.InfoContext(ctx, "http server started", slog.String("addr", c.server.Addr))
@@ -290,6 +339,10 @@ func (c *Container) Shutdown(ctx context.Context) {
 		c.log.ErrorContext(ctx, "position workers stopped forcibly", slog.Any("error", err))
 	}
 
+	if err := c.outbox.Stop(ctx); err != nil {
+		c.log.ErrorContext(ctx, "outbox publisher stopped forcibly", slog.Any("error", err))
+	}
+
 	c.producer.Close()
 
 	if err := c.push.Close(); err != nil {
@@ -326,6 +379,40 @@ func (c *Container) shutdownGRPC(ctx context.Context) {
 		c.grpcServer.Stop()
 		<-stopped
 	}
+}
+
+func pushResilience(cfg config.Push, mp metric.MeterProvider, log *slog.Logger) (push.Resilience, error) {
+	const operation = "push.request_position"
+
+	retrier, err := retry.New(operation, cfg.Retry.MaxAttempts, newBackoff(cfg.Retry), mp, log)
+	if err != nil {
+		return push.Resilience{}, err
+	}
+
+	limiter, err := ratelimit.New(operation, cfg.RateLimit.RPS, cfg.RateLimit.Burst, mp, log)
+	if err != nil {
+		return push.Resilience{}, err
+	}
+
+	circuitBreaker, err := breaker.New(operation, breaker.Config{
+		FailureThreshold: cfg.Breaker.FailureThreshold,
+		SuccessThreshold: cfg.Breaker.SuccessThreshold,
+		OpenTimeout:      cfg.Breaker.OpenTimeout,
+	}, mp, log)
+	if err != nil {
+		return push.Resilience{}, err
+	}
+
+	return push.Resilience{Retrier: retrier, Limiter: limiter, Breaker: circuitBreaker}, nil
+}
+
+func newBackoff(cfg config.Retry) *retry.Backoff {
+	return retry.NewBackoff(retry.BackoffConfig{
+		Initial:    cfg.Initial,
+		Max:        cfg.Max,
+		Multiplier: cfg.Multiplier,
+		Jitter:     cfg.Jitter,
+	}, rand.Float64)
 }
 
 func now() time.Time {

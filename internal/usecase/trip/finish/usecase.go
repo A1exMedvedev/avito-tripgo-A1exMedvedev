@@ -46,13 +46,17 @@ func (u *Usecase) Do(ctx context.Context, id uuid.UUID) (trip.Trip, error) {
 			return err
 		}
 
-		return u.trips.SaveStatusChange(ctx, model.StatusChange{
+		if err := u.trips.SaveStatusChange(ctx, model.StatusChange{
 			TripID:    t.ID,
 			From:      new(trip.StatusActive),
 			To:        trip.StatusCompleted,
 			Reason:    reasonFinished,
 			ChangedAt: *t.FinishedAt,
-		})
+		}); err != nil {
+			return err
+		}
+
+		return u.events.TripCompleted(ctx, t)
 	})
 	if err != nil {
 		return trip.Trip{}, fmt.Errorf("finish trip %s: %w", id, err)
@@ -60,13 +64,6 @@ func (u *Usecase) Do(ctx context.Context, id uuid.UUID) (trip.Trip, error) {
 
 	u.metrics.TripCompleted(ctx)
 	u.log.InfoContext(ctx, "trip completed", slog.String("trip_id", t.ID.String()))
-
-	if err := u.events.TripCompleted(ctx, t); err != nil {
-		u.log.ErrorContext(ctx, "publish trip completed event failed",
-			slog.String("trip_id", t.ID.String()),
-			slog.Any("error", err),
-		)
-	}
 
 	return t, nil
 }

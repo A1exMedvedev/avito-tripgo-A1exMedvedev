@@ -13,12 +13,17 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
 	"go.uber.org/goleak"
+	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/gateway/push"
 	pushv1 "github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/generated/push/v1"
+	"github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/infra/breaker"
+	"github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/infra/ratelimit"
+	"github.com/A1exMedvedev/avito-tripgo-A1exMedvedev/internal/infra/retry"
 )
 
 func TestMain(m *testing.M) {
@@ -97,7 +102,7 @@ func TestClient_RequestPosition(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			client := newClient(t, &pushServer{send: tt.send(t)})
+			client := newClient(t, &pushServer{send: tt.send(t)}, passThrough(gomock.NewController(t)))
 
 			err := client.RequestPosition(context.Background(), driverID, tripID)
 
@@ -106,7 +111,149 @@ func TestClient_RequestPosition(t *testing.T) {
 	}
 }
 
-func newClient(t *testing.T, srv pushv1.PushServiceServer) *push.Client {
+func TestClient_RetriesWithSameRequestID(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	limiter := NewMocklimiter(ctrl)
+	resilience := passThrough(ctrl)
+	resilience.Limiter = limiter
+
+	limiter.EXPECT().Wait(gomock.Any()).Return(nil).Times(2)
+
+	retrier := NewMockretrier(ctrl)
+	retrier.EXPECT().Do(gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(ctx context.Context, _ func(error) retry.Decision, fn func(context.Context) error) error {
+			assert.ErrorIs(t, fn(ctx), push.ErrUnavailable)
+			return fn(ctx)
+		})
+	resilience.Retrier = retrier
+
+	var requestIDs []string
+
+	client := newClient(t, &pushServer{send: func(_ context.Context, req *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+		requestIDs = append(requestIDs, req.GetRequestId())
+		if len(requestIDs) == 1 {
+			return nil, status.Error(codes.Unavailable, "stub")
+		}
+
+		return &pushv1.SendPushResponse{MessageId: "1"}, nil
+	}}, resilience)
+
+	require.NoError(t, client.RequestPosition(context.Background(), uuid.New(), uuid.New()))
+	require.Len(t, requestIDs, 2)
+	assert.Equal(t, requestIDs[0], requestIDs[1], "для Push Service повтор — тот же запрос")
+}
+
+func TestClient_ErrorPolicy(t *testing.T) {
+	tests := []struct {
+		name         string
+		code         codes.Code
+		retryAfter   string
+		limiterErr   error
+		wantDecision retry.Decision
+		wantOutcome  breaker.Outcome
+	}{
+		{
+			name:         "UNAVAILABLE ретраится, для брейкера это ошибка",
+			code:         codes.Unavailable,
+			wantDecision: retry.Decision{Retry: true},
+			wantOutcome:  breaker.Failure,
+		},
+		{
+			name:         "DEADLINE_EXCEEDED ретраится, для брейкера это ошибка",
+			code:         codes.DeadlineExceeded,
+			wantDecision: retry.Decision{Retry: true},
+			wantOutcome:  breaker.Failure,
+		},
+		{
+			name:         "RESOURCE_EXHAUSTED ретраится, сервис жив",
+			code:         codes.ResourceExhausted,
+			wantDecision: retry.Decision{Retry: true},
+			wantOutcome:  breaker.Success,
+		},
+		{
+			name:         "RESOURCE_EXHAUSTED с retry-after ждёт указанное время",
+			code:         codes.ResourceExhausted,
+			retryAfter:   "3",
+			wantDecision: retry.Decision{Retry: true, After: 3 * time.Second},
+			wantOutcome:  breaker.Success,
+		},
+		{
+			name:         "неразборчивый retry-after не мешает своей задержке",
+			code:         codes.ResourceExhausted,
+			retryAfter:   "soon",
+			wantDecision: retry.Decision{Retry: true},
+			wantOutcome:  breaker.Success,
+		},
+		{
+			name:        "INVALID_ARGUMENT не ретраится, сервис жив",
+			code:        codes.InvalidArgument,
+			wantOutcome: breaker.Success,
+		},
+		{
+			name:        "INTERNAL не ретраится, для брейкера это ошибка",
+			code:        codes.Internal,
+			wantOutcome: breaker.Failure,
+		},
+		{
+			name:        "отказ своего лимитера не ретраится и не влияет на брейкер",
+			limiterErr:  ratelimit.ErrLimited,
+			wantOutcome: breaker.Ignored,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			retrier, limiter, circuitBreaker := NewMockretrier(ctrl), NewMocklimiter(ctrl), NewMockcircuitBreaker(ctrl)
+
+			retrier.EXPECT().Do(gomock.Any(), gomock.Any(), gomock.Any()).
+				DoAndReturn(func(ctx context.Context, decide func(error) retry.Decision, fn func(context.Context) error) error {
+					err := fn(ctx)
+					assert.Equal(t, tt.wantDecision, decide(err))
+
+					return err
+				})
+			circuitBreaker.EXPECT().Do(gomock.Any(), gomock.Any(), gomock.Any()).
+				DoAndReturn(func(ctx context.Context, judge func(error) breaker.Outcome, fn func(context.Context) error) error {
+					err := fn(ctx)
+					assert.Equal(t, tt.wantOutcome, judge(err))
+
+					return err
+				})
+			limiter.EXPECT().Wait(gomock.Any()).Return(tt.limiterErr)
+
+			client := newClient(t, &pushServer{send: func(ctx context.Context, _ *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+				if tt.retryAfter != "" {
+					assert.NoError(t, grpc.SetTrailer(ctx, metadata.Pairs("retry-after", tt.retryAfter)))
+				}
+
+				return nil, status.Error(tt.code, "stub")
+			}}, push.Resilience{Retrier: retrier, Limiter: limiter, Breaker: circuitBreaker})
+
+			assert.Error(t, client.RequestPosition(context.Background(), uuid.New(), uuid.New()))
+		})
+	}
+}
+
+func passThrough(ctrl *gomock.Controller) push.Resilience {
+	retrier, limiter, circuitBreaker := NewMockretrier(ctrl), NewMocklimiter(ctrl), NewMockcircuitBreaker(ctrl)
+
+	retrier.EXPECT().Do(gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(ctx context.Context, _ func(error) retry.Decision, fn func(context.Context) error) error {
+			return fn(ctx)
+		}).
+		AnyTimes()
+	circuitBreaker.EXPECT().Do(gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(ctx context.Context, _ func(error) breaker.Outcome, fn func(context.Context) error) error {
+			return fn(ctx)
+		}).
+		AnyTimes()
+	limiter.EXPECT().Wait(gomock.Any()).Return(nil).AnyTimes()
+
+	return push.Resilience{Retrier: retrier, Limiter: limiter, Breaker: circuitBreaker}
+}
+
+func newClient(t *testing.T, srv pushv1.PushServiceServer, resilience push.Resilience) *push.Client {
 	t.Helper()
 
 	lis, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
@@ -123,7 +270,7 @@ func newClient(t *testing.T, srv pushv1.PushServiceServer) *push.Client {
 		_ = server.Serve(lis)
 	}()
 
-	client, err := push.New(lis.Addr().String(), 200*time.Millisecond,
+	client, err := push.New(lis.Addr().String(), 200*time.Millisecond, resilience,
 		tracenoop.NewTracerProvider(), metricnoop.NewMeterProvider(), propagation.TraceContext{})
 	require.NoError(t, err)
 

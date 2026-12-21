@@ -17,6 +17,44 @@ import (
 	gomock "go.uber.org/mock/gomock"
 )
 
+// Mockoutbox is a mock of outbox interface.
+type Mockoutbox struct {
+	ctrl     *gomock.Controller
+	recorder *MockoutboxMockRecorder
+	isgomock struct{}
+}
+
+// MockoutboxMockRecorder is the mock recorder for Mockoutbox.
+type MockoutboxMockRecorder struct {
+	mock *Mockoutbox
+}
+
+// NewMockoutbox creates a new mock instance.
+func NewMockoutbox(ctrl *gomock.Controller) *Mockoutbox {
+	mock := &Mockoutbox{ctrl: ctrl}
+	mock.recorder = &MockoutboxMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *Mockoutbox) EXPECT() *MockoutboxMockRecorder {
+	return m.recorder
+}
+
+// Save mocks base method.
+func (m *Mockoutbox) Save(ctx context.Context, e model.OutboxEvent) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Save", ctx, e)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// Save indicates an expected call of Save.
+func (mr *MockoutboxMockRecorder) Save(ctx, e any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Save", reflect.TypeOf((*Mockoutbox)(nil).Save), ctx, e)
+}
+
 // Mockproducer is a mock of producer interface.
 type Mockproducer struct {
 	ctrl     *gomock.Controller
@@ -41,18 +79,18 @@ func (m *Mockproducer) EXPECT() *MockproducerMockRecorder {
 	return m.recorder
 }
 
-// Publish mocks base method.
-func (m_2 *Mockproducer) Publish(ctx context.Context, m model.Message) error {
-	m_2.ctrl.T.Helper()
-	ret := m_2.ctrl.Call(m_2, "Publish", ctx, m)
-	ret0, _ := ret[0].(error)
+// PublishBatch mocks base method.
+func (m *Mockproducer) PublishBatch(ctx context.Context, messages []model.Message) []error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "PublishBatch", ctx, messages)
+	ret0, _ := ret[0].([]error)
 	return ret0
 }
 
-// Publish indicates an expected call of Publish.
-func (mr *MockproducerMockRecorder) Publish(ctx, m any) *gomock.Call {
+// PublishBatch indicates an expected call of PublishBatch.
+func (mr *MockproducerMockRecorder) PublishBatch(ctx, messages any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Publish", reflect.TypeOf((*Mockproducer)(nil).Publish), ctx, m)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PublishBatch", reflect.TypeOf((*Mockproducer)(nil).PublishBatch), ctx, messages)
 }
 
 // Mockmetrics is a mock of metrics interface.

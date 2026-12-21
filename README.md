@@ -14,7 +14,10 @@
   свежих координат через сканер, ограниченную очередь, пул воркеров и Push Service;
 - **лабораторная работа 4**: gRPC-сервер рядом с HTTP над теми же usecase, гейтвей
   Push Service переведён на gRPC, событие `trip.completed` в Kafka, создание поездок по
-  командам из Kafka с идемпотентностью по `command_id` и DLQ.
+  командам из Kafka с идемпотентностью по `command_id` и DLQ;
+- **лабораторная работа 5**: ретраи с backoff, rate limiter и circuit breaker на вызовах
+  Push Service, ретраи публикации в Kafka, transactional outbox для `trip.completed`
+  (вариант А).
 
 ## Требования
 
@@ -93,10 +96,25 @@ make run                       # HTTP на $HTTP_ADDR (:8080), gRPC на $GRPC_A
 | `POSITION_WORKERS` | нет | `4` | число воркеров |
 | `POSITION_QUEUE_SIZE` | нет | `100` | ёмкость очереди |
 | `PUSH_GRPC_ADDR` | да | `localhost:9095` | gRPC-адрес Push Service, пишет `tripgoctl` в `.env` |
-| `PUSH_REQUEST_TIMEOUT` | нет | `1s` | таймаут одного вызова Push Service |
+| `PUSH_REQUEST_TIMEOUT` | нет | `1s` | таймаут одной попытки вызова Push Service |
+| `PUSH_TASK_TIMEOUT` | нет | `2s` | бюджет задачи: все попытки, паузы и ожидание лимитера |
+| `PUSH_RETRY_MAX_ATTEMPTS` | нет | `3` | сколько всего попыток, считая первую |
+| `PUSH_BACKOFF_INITIAL` | нет | `100ms` | пауза перед первым повтором |
+| `PUSH_BACKOFF_MAX` | нет | `2s` | потолок паузы |
+| `PUSH_BACKOFF_MULTIPLIER` | нет | `2.0` | во сколько раз растёт пауза |
+| `PUSH_BACKOFF_JITTER` | нет | `0.2` | какую долю паузы можно случайно вычесть, от 0 до 1 |
+| `PUSH_RATE_LIMIT_RPS` | нет | `20` | сколько вызовов в секунду разрешает лимитер |
+| `PUSH_RATE_LIMIT_BURST` | нет | `40` | сколько вызовов проходит сразу после простоя |
+| `PUSH_BREAKER_FAILURES` | нет | `10` | сколько ошибок подряд открывают circuit breaker |
+| `PUSH_BREAKER_OPEN_TIMEOUT` | нет | `10s` | пауза до пробных вызовов |
+| `PUSH_BREAKER_SUCCESSES` | нет | `2` | сколько успешных проб закрывают circuit breaker |
 | `GRPC_ADDR` | да | `:9091` | адрес gRPC-сервера |
 | `BROKER_BROKERS` | да | `localhost:19092` | адреса брокеров через запятую, пишет `tripgoctl` в `.env` |
-| `BROKER_REQUEST_TIMEOUT` | нет | `5s` | таймаут публикации в топик и коммита оффсета |
+| `BROKER_REQUEST_TIMEOUT` | нет | `2s` | таймаут одной попытки публикации и коммита оффсета |
+| `BROKER_PUBLISH_TIMEOUT` | нет | `7s` | бюджет публикации в DLQ вместе с повторами |
+| `BROKER_RETRY_MAX_ATTEMPTS`, `BROKER_BACKOFF_{INITIAL,MAX,MULTIPLIER,JITTER}` | нет | `3`, `100ms`, `2s`, `2.0`, `0.2` | то же, что `PUSH_*`, для Kafka; по этому же backoff откладываются события outbox |
+| `OUTBOX_POLL_INTERVAL` | нет | `1s` | как часто publisher проверяет outbox |
+| `OUTBOX_BATCH_SIZE` | нет | `100` | сколько событий берётся за раз |
 | `TRIP_EVENTS_TOPIC` | нет | `trip.events.v1` | топик событий о завершении |
 | `TRIP_COMMANDS_TOPIC` | нет | `trip.commands.v1` | топик команд на создание поездки |
 | `TRIP_COMMANDS_DLQ_TOPIC` | нет | `trip.commands.v1.dlq` | DLQ для команд |
@@ -170,7 +188,12 @@ http/*   usecase/*   repository/*  ──► infra/postgres
 | `internal/grpc/interceptor` | `Logging → Metrics → Recover`, трейсы — stats handler `otelgrpc` | OTel, gRPC |
 | `internal/grpc/domainerror` | единственный маппинг ошибки в gRPC-код | домен, gRPC |
 | `internal/grpc/request`, `internal/grpc/response` | конвертация proto ↔ домен | домен, `generated/trip` |
-| `internal/producer/tripevents` | событие `trip.completed`: тело, ключ, заголовки | домен, `model` |
+| `internal/worker/outbox` | публикация событий из outbox в фоне | `model`, OTel |
+| `internal/producer/tripevents` | событие `trip.completed`: `Recorder` пишет тело в outbox, `Publisher` отправляет в топик с ключом и заголовками | домен, `model` |
+| `internal/repository/outbox` | SQL для `outbox_events` | `model`, `infra/postgres/transaction` |
+| `internal/infra/retry` | backoff и повторы, общие для Push Service и Kafka | OTel |
+| `internal/infra/ratelimit` | token bucket | OTel |
+| `internal/infra/breaker` | circuit breaker | OTel |
 | `internal/consumer/tripcommands` | разбор команды, вызов usecase, DLQ | домен, `model` |
 | `internal/infra/kafka` | клиент franz-go: продюсер и consumer-группа | franz-go, OTel, `model` |
 | `internal/generated` | код, сгенерированный из proto | protobuf, gRPC |
@@ -237,10 +260,13 @@ Usecase только решает, когда занимать ключ, и сч
 | Хендлеры | `internal/http/trip/*`, `internal/http/health` | `httptest` + моки usecase и логгера |
 | Репозиторий, транзакции, выборка для опроса, координаты | `internal/repository/trip` | настоящий PostgreSQL, тег `integration` |
 | Сканер, очередь, воркеры | `internal/worker/positions` | `gomock`, управляемый тикер, in-memory метрики, `goleak` |
-| Гейтвей Push Service | `internal/gateway/push` | настоящий gRPC-сервер-заглушка на `127.0.0.1:0`, `goleak` |
+| Гейтвей Push Service | `internal/gateway/push` | настоящий gRPC-сервер-заглушка на `127.0.0.1:0`, моки ретрая, лимитера и брейкера, `goleak` |
+| Backoff, лимитер, circuit breaker | `internal/infra/{retry,ratelimit,breaker}` | время подменяет `testing/synctest`, in-memory метрики, `goleak` |
+| Publisher outbox | `internal/worker/outbox` | `gomock`, управляемый тикер, in-memory метрики, `goleak` |
+| Outbox целиком | `internal/repository/outbox` | настоящие Redpanda и PostgreSQL, тег `integration` |
 | gRPC-методы | `internal/grpc/trip/*`, `internal/grpc/position/*` | моки usecase и логгера, проверка кода и тела ответа |
 | Маппинг ошибок gRPC, конвертация proto ↔ домен | `internal/grpc/domainerror`, `internal/grpc/request`, `internal/grpc/response` | table-driven |
-| Продюсер событий | `internal/producer/tripevents` | мок продюсера, проверка ключа, заголовков и тела |
+| События | `internal/producer/tripevents` | моки outbox и продюсера, проверка тела, ключа и заголовков |
 | Обработчик команд | `internal/consumer/tripcommands` | моки usecase, DLQ, метрик и логгера |
 | Команда из топика → поездка в БД | `internal/consumer/tripcommands` | настоящие Redpanda и PostgreSQL, тег `integration` |
 
@@ -284,16 +310,33 @@ Unit-тесты написаны в одном стиле: один таблич
 | каждый gRPC-метод: успех и коды из таблицы маппинга | `grpc/trip/{create,get,finish}`, `grpc/position/{save,list}: TestHandler_Handle`, `grpc/domainerror: TestStatus` |
 | конвертация proto ↔ домен, `nil`-времена | `grpc/response: TestTrip`, `TestPositions`, `grpc/request: TestFields` |
 | usecase не изменился при переводе гейтвея на gRPC | `usecase/position/*` и `worker/positions` не правились; `gateway/push: TestClient_RequestPosition` |
-| producer: ключ, заголовки, тело | `producer/tripevents: TestPublisher_TripCompleted` |
-| ошибка публикации не ломает завершение | `usecase/trip/finish: TestUsecase_Do/ошибка публикации события…` |
+| producer: ключ, заголовки, тело | `producer/tripevents: TestPublisher_Publish`, `TestRecorder_TripCompleted` |
+| ошибка публикации не ломает завершение | `repository/outbox: TestWorker_BrokerFailureDoesNotLoseEvent` |
 | consumer создаёт поездку по валидной команде | `consumer/tripcommands: TestHandler_Handle/успех…`, `TestConsumer_CommandFromTopicCreatesTripOnce` |
 | повторная доставка `command_id` не создаёт вторую поездку | `usecase/trip/create: TestUsecase_Do/повторная доставка…`, `repository/trip: TestCreateTrip_ConcurrentDeliveriesOfOneCommand_OnlyOneTrip`, `TestConsumer_CommandFromTopicCreatesTripOnce` |
 | битое сообщение уезжает в DLQ с заголовками и не блокирует следующие | `consumer/tripcommands: TestHandler_Handle/битый JSON…`, `TestConsumer_CommandFromTopicCreatesTripOnce` |
 | DLQ недоступен: оффсет не коммитится, лаг виден в метрике, после восстановления партиция работает дальше | `consumer/tripcommands: TestConsumer_DLQUnavailable_OffsetNotCommittedUntilRecovered` |
 | `command_id` откатывается вместе с поездкой | `repository/trip: TestClaimCommand_RolledBackTogetherWithTrip` |
 
-Время в тестах сканера подменено: тикер спрятан за интерфейсом `clock`, тест сам
-отправляет тики в канал. `time.Sleep` нигде нет, синхронизация — каналами.
+Сценарии лабораторной работы 5:
+
+| Сценарий | Тест |
+|---|---|
+| последовательность задержек совпадает с формулой, jitter не выходит за коридор | `infra/retry: TestBackoff_Delay`, `TestBackoff_DelayStaysInJitterCorridor` |
+| отмена контекста прерывает ожидание, пауза не выходит за бюджет, `Retry-After` учитывается | `infra/retry: TestRetrier_Do` |
+| неретраибельная ошибка не повторяется | `infra/retry: TestRetrier_Do/неретраибельная…`, `gateway/push: TestClient_ErrorPolicy`, `infra/kafka: TestDecide` |
+| все попытки идут с одним `request_id` | `gateway/push: TestClient_RetriesWithSameRequestID` |
+| лимитер: `rps=10` пропускает около 10 в секунду, burst, вызовы из многих горутин | `infra/ratelimit: TestLimiter_Wait` |
+| лимитер не блокирует навсегда | `infra/ratelimit: TestLimiter_WaitDoesNotBlockWhenTokenIsBeyondDeadline`, `TestLimiter_CanceledWaitReturnsToken` |
+| брейкер: полный цикл, неудачная проба возвращает в `open` | `infra/breaker: TestBreaker_Do` |
+| событие пишется в одной транзакции с завершением | `repository/outbox: TestFinish_EventIsSavedInSameTransaction` |
+| отказ брокера не теряет событие, после возврата оно уходит | `repository/outbox: TestWorker_BrokerFailureDoesNotLoseEvent` |
+| две реплики не публикуют событие дважды | `repository/outbox: TestWorker_TwoReplicasPublishEachEventOnce` |
+| порядок событий одной поездки | `repository/outbox: TestRepo_LockPendingKeepsOrderWithinTrip` |
+
+Время в тестах сканера и outbox подменено: тикер спрятан за интерфейсом `clock`, тест сам
+отправляет тики в канал. Тесты backoff, лимитера и брейкера идут внутри `testing/synctest`:
+часы там виртуальные, `time.Sleep` их переводит и реального времени не занимает.
 
 Интеграционные тесты сами поднимают контейнер с PostgreSQL и накатывают миграции. Каждый
 тест создаёт поездку со случайными идентификаторами и удаляет её в `t.Cleanup`, поэтому
@@ -312,7 +355,7 @@ DOCKER_HOST=unix://$HOME/.lima/<instance>/sock/docker.sock TESTCONTAINERS_RYUK_D
               каждые POSITION_CHECK_INTERVAL
  PostgreSQL ──────────────► сканер ──► очередь (канал на POSITION_QUEUE_SIZE) ──► POSITION_WORKERS воркеров ──► Push Service
      ▲       одна выборка     │              ▲                                         │   REQUEST_POSITION,
-     │                        │              │ Cancel(tripID)                          │   таймаут PUSH_REQUEST_TIMEOUT
+     │                        │              │ Cancel(tripID)                          │   бюджет PUSH_TASK_TIMEOUT   
      └── POST /positions ─────┘──────────────┘                                         ▼
                                                                              «пришли координату» на устройство
 ```
@@ -347,9 +390,10 @@ DOCKER_HOST=unix://$HOME/.lima/<instance>/sock/docker.sock TESTCONTAINERS_RYUK_D
   старая задача не должна отправить второй пуш.
 - **Пауза между пушами** — период тикера. Отметку об отправке мы не храним, поэтому
   неответившая поездка снова попадёт в выборку через `POSITION_CHECK_INTERVAL`.
-- **Ошибки Push Service** не роняют воркер: одна попытка, `Warn` в лог, `result="error"` в
-  метриках. Ретраев нет, они в лабораторной работе 5. С ЛР4 гейтвей ходит в Push Service
-  по gRPC, см. раздел «gRPC и события».
+- **Ошибки Push Service** не роняют воркер: гейтвей повторяет временные ошибки в пределах
+  `PUSH_TASK_TIMEOUT`, см. раздел «Устойчивость». Если не помогло — `Warn` в лог и
+  `result="error"` в метриках. С ЛР4 гейтвей ходит в Push Service по gRPC, см. раздел
+  «gRPC и события».
 - **Трейсы.** Обход — спан `positions.scan` со спанами SQL внутри. Обработка задачи — спан
   `positions.request` в своём трейсе со span link на обход: она асинхронна и переживает
   исходный тик. Вызов Push Service — дочерний gRPC-спан, контекст уходит в метаданных.
@@ -446,16 +490,18 @@ HTTP-реализация гейтвея удалена, вместо неё в 
 
 - Соединение `grpc.NewClient` создаётся один раз в `container` и переиспользуется всеми
   воркерами, закрывается при остановке.
-- Таймаут на вызов — `context.WithTimeout(ctx, PUSH_REQUEST_TIMEOUT)` внутри `RequestPosition`.
+- Таймаут на попытку — `context.WithTimeout(ctx, PUSH_REQUEST_TIMEOUT)` внутри `RequestPosition`,
+  на задачу целиком — `PUSH_TASK_TIMEOUT` в воркере.
 - Коды различаются: `UNAVAILABLE` → `ErrUnavailable`, `DEADLINE_EXCEEDED` → `ErrDeadlineExceeded`,
   `RESOURCE_EXHAUSTED` → `ErrRateLimited`, `INVALID_ARGUMENT` → `ErrRejected`. Текст ошибки с
   этим различием попадает в `Warn` воркера, а `rpc.client.duration` пишется с лейблом
   `rpc.grpc.status_code`.
 
 **Дифф в `internal/usecase`.** Из-за перевода гейтвея его нет. Дифф есть по двум другим
-пунктам этой работы: `usecase/trip/finish` получил зависимость `events` (публикация события
-после коммита, п. 5.3), а `usecase/trip/create` — ветку для `CommandID` (идемпотентность
-команд из Kafka в той же транзакции, п. 5.4). HTTP, gRPC и консьюмер вызывают один и тот же код.
+пунктам: `usecase/trip/finish` получил зависимость `events` (в ЛР4 публикация после
+коммита, с ЛР5 запись в outbox внутри транзакции), а `usecase/trip/create` — ветку для
+`CommandID` (идемпотентность команд из Kafka в той же транзакции). HTTP, gRPC и консьюмер
+вызывают один и тот же код.
 
 ### Топики
 
@@ -476,28 +522,16 @@ HTTP-реализация гейтвея удалена, вместо неё в 
 
 ### Producer
 
-`usecase/trip/finish` после коммита вызывает `producer/tripevents.Publisher.TripCompleted`.
-`event_id` — новый UUIDv7 на каждое событие. Публикация синхронная (`ProduceSync`) с таймаутом
-`BROKER_REQUEST_TIMEOUT` и на контексте без отмены: если клиент отключился, событие всё равно
-отправляется. Идемпотентный режим продюсера franz-go выключен: пока он загружает producer id,
-таймаут на запись не соблюдается, и без брокера запрос `finish` висел бы до его возвращения.
-Из-за этого внутренний ретрай franz-go может записать событие дважды, потребители отсеивают
-дубль по `event_id`.
-Ошибка публикации пишется в лог уровнем `Error` и в
-`tripgo.events.published{result="error"}`, но ответ клиенту остаётся `200`: поездка уже
-завершена и закоммичена.
+Событие о завершении публикует не usecase, а воркер outbox, см. раздел «Transactional
+outbox». Сам продюсер (`infra/kafka.Producer`) умеет две вещи:
 
-**Где теряется событие.** Коммит в PostgreSQL и запись в Kafka — две разные системы, общей
-транзакции у них нет. Событие теряется, если:
+- `Publish` — одно сообщение с повторами, им пользуется DLQ;
+- `PublishBatch` — пачка с ошибкой на каждое сообщение, без повторов на месте. Им пользуется
+  outbox: повтор там назначается через `next_attempt_at`.
 
-- брокер недоступен или не ответил за `BROKER_REQUEST_TIMEOUT` после коммита: ответ `200`,
-  события нет, видно только по логу и `result="error"`;
-- процесс упал или его убили между коммитом и успешной публикацией;
-- shutdown не уложился в `SHUTDOWN_TIMEOUT` и оборвал публикацию.
-
-Повторить публикацию некому: факт «событие ещё не отправлено» нигде не записан. Это
-закрывает transactional outbox из ЛР5: событие пишется в таблицу в той же транзакции, что
-и завершение, а отдельный publisher отправляет его, пока не получится.
+Идемпотентный режим продюсера franz-go выключен: пока он загружает producer id, таймаут на
+запись не соблюдается, и без брокера вызов висел бы до его возвращения. Из-за этого повтор
+может записать сообщение дважды, потребители отсеивают дубль по `event_id`.
 
 ### Consumer
 
@@ -545,7 +579,7 @@ HTTP-реализация гейтвея удалена, вместо неё в 
 | не прошла доменная валидация (координаты, цена) | `invalid_message` | DLQ |
 | новый `command_id`, но водитель занят | `driver_busy` | DLQ |
 | любая другая ошибка, например бд | `processing_failed` | DLQ, ретраев нет |
-| в DLQ записать не удалось | — | оффсет не коммитится, `Error` в лог, через 1 с сообщение обрабатывается снова, задержка растёт вдвое до 30 с. Партиция стоит, пока DLQ недоступен, и продолжает работу сама, когда он вернулся |
+| в DLQ записать не удалось | — | оффсет не коммитится, `Error` в лог, сообщение обрабатывается снова после паузы по `BROKER_BACKOFF_*`. Партиция стоит, пока DLQ недоступен, и продолжает работу сама, когда он вернулся |
 
 Ключ сообщения сверяется с `driver_id` в теле. Если они не совпадают, команда всё равно
 обрабатывается, но в лог пишется `Warn`: с неправильным ключом команды одного водителя могут
@@ -590,16 +624,17 @@ HTTP-реализация гейтвея удалена, вместо неё в 
    дорабатывают. Если `SHUTDOWN_TIMEOUT` кончился, соединения закрываются принудительно;
 2. consumer: перестаёт брать новые команды, дорабатывает текущие, выходит из группы;
 3. сканер и воркеры опроса;
-4. продюсер Kafka: к этому моменту его больше никто не вызывает — ни ручки `finish`, ни DLQ;
-5. gRPC-соединение с Push Service, телеметрия, пул БД.
+4. publisher outbox: дорабатывает текущую пачку. Что не успело уйти, остаётся в таблице и
+   уйдёт после рестарта;
+5. продюсер Kafka: к этому моменту его больше никто не вызывает — ни outbox, ни DLQ;
+6. gRPC-соединение с Push Service, телеметрия, пул БД.
 
 ### Упрощения
 
 - ретраев обработки нет: любая необработанная команда уезжает в DLQ, даже если бд просто моргнула.
   Повторяется только запись в DLQ, чтобы не потерять сообщение;
 - события в JSON без схемы: тип поля может поменяться, и потребитель узнает об этом в
-  рантайме, поэтому входящая команда всегда валидируется;
-- событие о завершении может потеряться, см. выше.
+  рантайме, поэтому входящая команда всегда валидируется.
 
 ### Как проверить вручную
 
@@ -613,6 +648,126 @@ rpk group describe trip-service --brokers "$BROKER_BROKERS"
 
 Команды в `trip.commands.v1` кладутся через Redpanda Console (ссылка из `tripgoctl connect`),
 ключ — `driver_id`.
+
+## Устойчивость
+
+Каждая попытка вызова Push Service проходит один и тот же путь:
+
+```
+воркер ──► ретраи ──► circuit breaker ──► rate limiter ──► SendPush
+           пауза и     открыт — отказ      нет токена —     таймаут
+           повтор      сразу, без сети     ждём или отказ   PUSH_REQUEST_TIMEOUT
+```
+
+Лимитер стоит внутри цикла повторов, потому что Push Service считает физические вызовы:
+токен тратит и первая попытка, и каждый повтор. `request_id` у всех попыток одной задачи
+одинаковый, поэтому для Push Service повтор — тот же запрос.
+
+### Ретраи
+
+`infra/retry` общий для Push Service и Kafka, что повторять, решает вызывающий.
+
+- Пауза — `min(initial × multiplier^attempt, max)`, случайно уменьшенная не больше чем на
+  долю `jitter`. При значениях по умолчанию это 80–100 мс, потом 160–200 мс. Jitter только
+  уменьшает паузу, поэтому она никогда не больше `max`.
+- Ожидание — `select` на таймере и `ctx.Done()`.
+- Если пауза не помещается в оставшийся бюджет, повтора нет: воркер освобождается сразу.
+- Для `RESOURCE_EXHAUSTED` пауза берётся из `retry-after` в метаданных ответа (секунды или
+  HTTP-дата). Если его нет или он не разбирается, работает обычный backoff. Заглушка курса
+  по gRPC `retry-after` не присылает.
+
+| Что | Повторяем | Не повторяем |
+|---|---|---|
+| Push Service | `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `RESOURCE_EXHAUSTED` | `INVALID_ARGUMENT` и остальные коды, отказ своего лимитера, открытый брейкер |
+| Kafka | таймауты, обрыв соединения, ошибки, которые протокол считает временными (`kerr.IsRetriable`) | слишком большое сообщение, нет прав и другие постоянные ошибки |
+
+Попыток три, но бюджет задачи 2 с, поэтому при таймаутах по 1 с успевает пройти две. Бюджет
+важнее числа попыток: пока воркер повторяет вызов, он не берёт другие задачи. С
+`POSITION_WORKERS=4` и бюджетом 2 с пул в худшем случае разбирает 2 задачи в секунду.
+
+### Rate limiter
+
+`infra/ratelimit` — token bucket на 20 вызовов в секунду с запасом 40, один на все воркеры
+процесса. Цифры совпадают с лимитом самого Push Service.
+
+**Когда токенов нет**, вызов ждёт свой токен, если тот появится до дедлайна задачи. Если не
+появится, вызов отклоняется сразу и задача считается неуспешной. Опрос координат фоновый, и
+подождать доли секунды дешевле, чем потерять задачу до следующего тика. Вечно ждать нельзя:
+ожидание ограничено `PUSH_TASK_TIMEOUT`. Отклонённая поездка снова попадёт в выборку на
+следующем тике. Ожидающие получают токены в порядке очереди, отменённый вызов токен
+возвращает.
+
+Лимит действует на процесс: у трёх реплик он в сумме втрое больше.
+
+### Circuit breaker
+
+`infra/breaker`, задание со звёздочкой. Состояние общее для всех воркеров.
+
+| Состояние | Что происходит | Переход |
+|---|---|---|
+| `closed` | вызовы идут | `PUSH_BREAKER_FAILURES` ошибок подряд → `open` |
+| `open` | отказ сразу, сеть не трогаем, задача — `result="error"` | прошло `PUSH_BREAKER_OPEN_TIMEOUT` → `half-open` |
+| `half-open` | проходит не больше `PUSH_BREAKER_SUCCESSES` пробных вызовов, остальным отказ | все пробы успешны → `closed`, любая ошибка → `open` |
+
+Ошибка для брейкера — недоступность, таймаут или неизвестный код. `INVALID_ARGUMENT` и
+`RESOURCE_EXHAUSTED` означают, что сервис жив, это успех. Отказ своего лимитера и отмена
+ничего не говорят о Push Service и не учитываются. Ответ, который пришёл уже после смены
+состояния, тоже не учитывается.
+
+Порог 10, а не 5: когда падает половина вызовов, пять ошибок подряд случаются быстро, и
+брейкер закрывал бы дорогу к сервису, до которого ещё можно достучаться повтором.
+
+### Метрики
+
+| Метрика | Что показывает |
+|---|---|
+| `tripgo.retry.attempts{operation, outcome}` | `retry` — сделан повтор, `success` — повтор помог, `exhausted` — кончились попытки или бюджет |
+| `tripgo.ratelimit.decisions{operation, result}` | `allowed` — токен был сразу, `throttled` — пришлось ждать или отказать |
+| `tripgo.breaker.transitions{operation, state}` | в какое состояние перешёл брейкер |
+
+## Transactional outbox
+
+Раньше `finish` публиковал событие после коммита, и оно терялось, если брокер лежал или
+процесс падал между коммитом и отправкой. Теперь событие пишется в `outbox_events`
+(миграция `00008`) в той же транзакции, что и завершение: либо сохранилось и то и другое,
+либо ничего. Ручка `finish` в Kafka не ходит и от брокера не зависит.
+
+```
+finish ──► BEGIN; UPDATE trips; INSERT журнал; INSERT outbox_events; COMMIT
+                                                      │
+worker/outbox, раз в OUTBOX_POLL_INTERVAL ◄───────────┘
+   BEGIN; SELECT … FOR UPDATE SKIP LOCKED; публикация в Kafka;
+   UPDATE published_at или attempts, last_error, next_attempt_at; COMMIT
+```
+
+- **Несколько реплик.** `SKIP LOCKED` пропускает строки, которые уже взяла другая реплика,
+  поэтому одно событие одновременно публикует только одна.
+- **Неудача.** `attempts` растёт, в `last_error` пишется причина, `next_attempt_at`
+  сдвигается по тому же backoff (`BROKER_BACKOFF_*`). Попытки не ограничены: событие ждёт,
+  пока брокер вернётся.
+- **Порядок.** Событие берётся, только если у той же поездки нет более раннего
+  неопубликованного. Для этой проверки есть второй частичный индекс, по `aggregate_id`. Ключ
+  в Kafka — `trip_id`, поэтому и в топике порядок сохраняется.
+- **Очередь накопилась.** Если пачка ушла целиком, следующая берётся сразу, без ожидания
+  тика.
+- **Гарантия — at-least-once.** Процесс может упасть после записи в Kafka и до коммита
+  `published_at`, тогда событие уйдёт ещё раз с тем же `event_id`. Дубль отсеивает
+  потребитель.
+
+| Метрика | Что показывает |
+|---|---|
+| `tripgo.outbox.pending` | сколько событий ждут публикации |
+| `tripgo.outbox.published{result}` | попытки публикации: `ok` или `error` |
+| `tripgo.outbox.age` | возраст самого старого неопубликованного события на каждом проходе |
+
+Упрощения: опубликованные строки не удаляются, таблица растёт; пока идёт публикация пачки,
+открыта транзакция (не дольше `BROKER_REQUEST_TIMEOUT`).
+
+Проверить руками: остановить брокер, завершить поездку, посмотреть строку, запустить брокер.
+
+```sql
+SELECT id, published_at, attempts, last_error FROM outbox_events ORDER BY created_at DESC LIMIT 5;
+```
 
 ## Observability
 
